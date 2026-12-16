@@ -37,6 +37,173 @@ struct AppUpdaterTests {
     @Test func menuTitleNamesAPendingUpdate() {
         #expect(UpdatePolicy.menuTitle(pendingVersion: nil) == "Check for Updates…")
         #expect(UpdatePolicy.menuTitle(pendingVersion: "1.0.2") == "Install Update (1.0.2)…")
+        // A downloaded update that waits for muesli to be idle comes first.
+        #expect(UpdatePolicy.menuTitle(readyVersion: "1.0.3", pendingVersion: nil) == "Restart to Update (1.0.3)")
+        #expect(UpdatePolicy.menuTitle(readyVersion: "1.0.3", pendingVersion: "1.0.3") == "Restart to Update (1.0.3)")
+    }
+
+    // MARK: - "muesli has been updated!"
+
+    @Test func theMessageIsTheOwnersWording() {
+        #expect(UpdatePolicy.updatedMessage == "muesli has been updated!")
+    }
+
+    @Test func firstLaunchEverSaysNothing() {
+        #expect(UpdatePolicy.updatedVersion(last: nil, current: "1.0.3") == nil)
+    }
+
+    @Test func sameVersionSaysNothing() {
+        #expect(UpdatePolicy.updatedVersion(last: "1.0.3", current: "1.0.3") == nil)
+    }
+
+    @Test func newerVersionIsAnnounced() {
+        #expect(UpdatePolicy.updatedVersion(last: "1.0.2", current: "1.0.3") == "1.0.3")
+        // Compared as numbers, not as text.
+        #expect(UpdatePolicy.updatedVersion(last: "1.0.9", current: "1.0.10") == "1.0.10")
+        #expect(UpdatePolicy.updatedVersion(last: "1.0.10", current: "1.1") == "1.1")
+    }
+
+    @Test func olderVersionSaysNothing() {
+        #expect(UpdatePolicy.updatedVersion(last: "1.0.10", current: "1.0.9") == nil)
+    }
+
+    /// A copy from before muesli remembered its version has no last version,
+    /// but it has run: its first launch of this version is an update.
+    @Test func aCopyThatRanBeforeIsAnUpdate() {
+        #expect(UpdatePolicy.updatedVersion(last: nil, current: "1.0.3", ranBefore: true) == "1.0.3")
+    }
+
+    @Test func launchesAreRememberedSoTheMessageShowsOnce() throws {
+        let suite = "muesli-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+
+        #expect(UpdatePolicy.noteLaunch(current: "1.0.2", defaults: defaults) == nil)   // first install
+        #expect(UpdatePolicy.noteLaunch(current: "1.0.2", defaults: defaults) == nil)   // plain relaunch
+        #expect(UpdatePolicy.noteLaunch(current: "1.0.3", defaults: defaults) == "1.0.3")
+        #expect(UpdatePolicy.noteLaunch(current: "1.0.3", defaults: defaults) == nil)   // only once
+        #expect(UpdatePolicy.noteLaunch(current: nil, defaults: defaults) == nil)
+        #expect(defaults.string(forKey: UpdatePolicy.lastLaunchedVersionKey) == "1.0.3")
+    }
+
+    @Test func aCopyWithSparkleStateButNoRememberedVersionIsAnUpdate() throws {
+        let suite = "muesli-tests-\(UUID().uuidString)"
+        let defaults = try #require(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        defaults.set(Date(), forKey: "SULastCheckTime")
+
+        #expect(UpdatePolicy.noteLaunch(current: "1.0.3", defaults: defaults) == "1.0.3")
+        #expect(UpdatePolicy.noteLaunch(current: "1.0.3", defaults: defaults) == nil)
+    }
+
+    // MARK: - Installing when idle
+
+    @MainActor final class Scene {
+        var blocker: UpdateBlocker?
+        var installs = 0
+        lazy var deferred = DeferredInstall(blocker: { [unowned self] in self.blocker })
+        func hold(_ version: String = "1.0.3") {
+            deferred.hold(version: version) { [unowned self] in self.installs += 1 }
+        }
+    }
+
+    @Test @MainActor func nothingPendingDoesNothing() {
+        let scene = Scene()
+        #expect(scene.deferred.poll() == .nothingPending)
+        #expect(scene.deferred.installNow() == .nothingPending)
+        #expect(!scene.deferred.isPending)
+    }
+
+    @Test @MainActor func anIdleAppInstallsAfterTwoQuietPolls() {
+        let scene = Scene()
+        scene.hold()
+        #expect(scene.deferred.isPending)
+        #expect(scene.deferred.version == "1.0.3")
+        #expect(scene.installs == 0)            // holding alone never installs
+        #expect(scene.deferred.poll() == .waiting)
+        #expect(scene.installs == 0)
+        #expect(scene.deferred.poll() == .started)
+        #expect(scene.installs == 1)
+        #expect(!scene.deferred.isPending)
+        #expect(scene.deferred.version == nil)
+        #expect(scene.deferred.poll() == .nothingPending)
+        #expect(scene.installs == 1)            // once
+    }
+
+    @Test @MainActor func aMeetingDefersTheInstallUntilItIsOver() {
+        let scene = Scene()
+        scene.blocker = .meeting
+        scene.hold()
+        for _ in 0..<10 { #expect(scene.deferred.poll() == .blocked(.meeting)) }
+        #expect(scene.installs == 0)
+        // The meeting ends and its refinement starts: still busy.
+        scene.blocker = .refining
+        #expect(scene.deferred.poll() == .blocked(.refining))
+        #expect(scene.installs == 0)
+        scene.blocker = nil
+        #expect(scene.deferred.poll() == .waiting)
+        #expect(scene.deferred.poll() == .started)
+        #expect(scene.installs == 1)
+    }
+
+    @Test @MainActor func gettingBusyAgainStartsTheQuietCountAgain() {
+        let scene = Scene()
+        scene.hold()
+        #expect(scene.deferred.poll() == .waiting)
+        scene.blocker = .meeting                // a meeting starts between two polls
+        #expect(scene.deferred.poll() == .blocked(.meeting))
+        scene.blocker = nil
+        #expect(scene.deferred.poll() == .waiting)
+        #expect(scene.installs == 0)
+        #expect(scene.deferred.poll() == .started)
+        #expect(scene.installs == 1)
+    }
+
+    @Test @MainActor func anOpenWindowDefersAScheduledInstall() {
+        let scene = Scene()
+        scene.blocker = .windowOpen
+        scene.hold()
+        #expect(scene.deferred.poll() == .blocked(.windowOpen))
+        #expect(scene.deferred.poll() == .blocked(.windowOpen))
+        #expect(scene.installs == 0)
+    }
+
+    @Test @MainActor func theMenuInstallsRightAwayButNeverDuringAMeetingOrRefinement() {
+        let scene = Scene()
+        scene.blocker = .meeting
+        scene.hold()
+        #expect(scene.deferred.installNow() == .blocked(.meeting))
+        scene.blocker = .refining
+        #expect(scene.deferred.installNow() == .blocked(.refining))
+        #expect(scene.installs == 0)
+        #expect(scene.deferred.isPending)
+        // An open window is the person's own; they asked for the restart.
+        scene.blocker = .windowOpen
+        #expect(scene.deferred.installNow() == .started)
+        #expect(scene.installs == 1)
+
+        scene.blocker = nil
+        scene.hold("1.0.4")
+        #expect(scene.deferred.installNow() == .started)   // no quiet polls needed
+        #expect(scene.installs == 2)
+    }
+
+    @Test @MainActor func aNewerDownloadReplacesTheHeldOne() {
+        let scene = Scene()
+        var second = 0
+        scene.hold("1.0.3")
+        #expect(scene.deferred.poll() == .waiting)
+        scene.deferred.hold(version: "1.0.4") { second += 1 }
+        #expect(scene.deferred.version == "1.0.4")
+        #expect(scene.deferred.poll() == .waiting)          // the count started again
+        #expect(scene.deferred.poll() == .started)
+        #expect(scene.installs == 0)
+        #expect(second == 1)
+    }
+
+    @Test func waitMessagesNameTheVersionAndTheReason() {
+        #expect(UpdateBlocker.meeting.waitMessage(version: "1.0.3") == "muesli 1.0.3 installs after the meeting")
+        #expect(UpdateBlocker.refining.waitMessage(version: "1.0.3") == "muesli 1.0.3 installs after the refinement")
     }
 
     /// The tests are hosted in the app, so `Bundle.main` is muesli.app: this
@@ -46,6 +213,10 @@ struct AppUpdaterTests {
         #expect(info.object(forInfoDictionaryKey: "SUFeedURL") as? String
                 == "https://muesli.oio.party/appcast.xml")
         #expect(info.object(forInfoDictionaryKey: "SUEnableAutomaticChecks") as? Bool == true)
+        #expect(info.object(forInfoDictionaryKey: "SUScheduledCheckInterval") as? Int == 21600)
+        // Updates install without asking.
+        #expect(info.object(forInfoDictionaryKey: "SUAllowsAutomaticUpdates") as? Bool == true)
+        #expect(info.object(forInfoDictionaryKey: "SUAutomaticallyUpdate") as? Bool == true)
         let key = info.object(forInfoDictionaryKey: "SUPublicEDKey") as? String
         #expect(key != nil)
         #expect(key == UpdatePolicy.publicKeyPlaceholder || UpdatePolicy.isUsablePublicKey(key))

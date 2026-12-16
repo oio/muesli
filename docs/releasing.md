@@ -256,8 +256,8 @@ ships 2.11.0.
   runs the script and holds the two to each other.
 
 In the app (`muesli/AppUpdater.swift`), `SUFeedURL` is `https://muesli.oio.party/appcast.xml`, checks are
-automatic (`SUEnableAutomaticChecks`, every 6 hours), and the person is asked before an update is
-installed. A scheduled check does not run while a meeting is being recorded. Debug builds never update.
+automatic (`SUEnableAutomaticChecks`, every 6 hours), and updates download and install silently
+once muesli is idle (never during a meeting or a refinement), then the app says it was updated. A scheduled check does not run while a meeting is being recorded. Debug builds never update.
 
 ## Version and build number
 

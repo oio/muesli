@@ -42,8 +42,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
 
         model = AppModel()
         model.startHotKey()
-        Task { await model.warmUp() }
-        updater = AppUpdater(meetingActive: { [weak self] in self?.model.meeting.isActive ?? false })
+        // First launch of a newer version (an update was installed): say so once.
+        // Not in Debug: its version is always 1.0 and it shares the defaults.
+        var updatedTo: String?
+        #if !DEBUG
+        updatedTo = UpdatePolicy.noteLaunch(
+            current: Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String,
+            defaults: .standard)
+        #endif
+        Task { await model.warmUp(updatedTo: updatedTo) }
+        updater = AppUpdater(blocker: { [weak self] in self?.updateBlocker })
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         refreshStatusIcon()
@@ -110,6 +118,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     @objc private func takeScreenshot() { model.takeScreenshot() }
 
     @objc private func checkForUpdates() { updater.checkForUpdates() }
+
+    /// What a relaunch for an update would interrupt right now, if anything.
+    private var updateBlocker: UpdateBlocker? {
+        guard let model else { return nil }
+        if model.meeting.isActive { return .meeting }
+        if model.meeting.isRefining { return .refining }
+        // Settings only while someone is in it: a window left open in the
+        // background must not hold updates back for days.
+        if settingsWindow?.isKeyWindow == true || MeetingStartPrompt.shared.isShowing { return .windowOpen }
+        return nil
+    }
 
     @objc private func showMeetingHUD() {
         // The meeting drive tick (~250 ms) re-shows the HUD once un-minimized.

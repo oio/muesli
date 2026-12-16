@@ -84,6 +84,8 @@ final class MeetingStartPrompt: NSObject {
         p.makeFirstResponder(input)
     }
 
+    var isShowing: Bool { panel != nil }
+
     func dismiss() {
         onCommit = nil
         panel?.orderOut(nil)

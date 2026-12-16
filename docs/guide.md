@@ -121,8 +121,17 @@ crash leaves both usable. The `.wav` is replaced by the `.m4a` (or removed) when
 
 ## Updates
 
-muesli updates itself. It looks for a newer version every 6 hours (not while a meeting is being
-recorded) and asks before installing one; **Check for Updates…** in the menu looks right away. Updates
-are downloaded from `https://muesli.oio.party` and are accepted only if they carry oio's update
-signature. A build you made yourself in Debug does not update.
+muesli updates itself, without asking. It looks for a newer version every 6 hours (not while a meeting
+is being recorded), downloads it in the background and installs it when muesli is idle: no meeting
+starting, recording or being finalized, no refinement running, and nobody typing in Settings or in the
+meeting-name prompt. Then it restarts by itself and shows **muesli has been updated!** with the new
+version. A recording is never interrupted for an update.
 
+**Check for Updates…** in the menu looks right away. While a downloaded update waits, the menu item
+reads **Restart to Update (x.y.z)**; choosing it installs the update at once, unless a meeting or a
+refinement is still running. Quitting muesli installs a downloaded update too. If an update cannot be
+installed silently (for example muesli is in a folder you cannot write to), muesli tells you and the
+menu shows **Install Update**, which opens a window that asks.
+
+Updates are downloaded from `https://muesli.oio.party` and are accepted only if they carry oio's update
+signature. A build you made yourself in Debug does not update.

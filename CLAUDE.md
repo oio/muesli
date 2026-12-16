@@ -139,6 +139,12 @@ scheduled check has found one; greyed out when the build has no updater), **Quit
   unit-tested.
 - `SPUUpdaterDelegate.updater(_:mayPerform:)` refuses a scheduled check while a meeting is active
   (`meeting.isActive`), so no update window comes up during one. A check from the menu always runs.
+- Updates install silently (`SUAutomaticallyUpdate`): Sparkle downloads in the background, and
+  `updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)` hands the install to `DeferredInstall`,
+  which runs it after `idlePollsNeeded` idle polls in a row (5 s timer; busy = `meeting.isActive` or
+  refining). `shouldPostponeRelaunchForUpdate` re-checks right before the relaunch. After the relaunch,
+  `noteLaunch` compares `CFBundleShortVersionString` with `lastLaunchedVersion` and shows
+  "muesli has been updated!" once (test pairs must differ in the short version, not only the build).
 - muesli has no Dock icon, so Sparkle's window for a scheduled find can open behind other windows.
   `AppUpdater` is the `SPUStandardUserDriverDelegate` with `supportsGentleScheduledUpdateReminders`:
   it shows one HUD line and renames the menu item; choosing it activates the app and brings Sparkle's

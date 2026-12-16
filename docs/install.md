@@ -14,9 +14,15 @@ macOS 15 or newer, if that is refused, go to System Settings > Privacy & Securit
 
 ## Updates
 
-muesli keeps itself up to date. When a new version is out it tells you (a small note on screen, and
-the menu shows **Install Update**); click it and choose **Install Update**. It does not look for
-updates while a meeting is being recorded. To look right away, choose **Check for Updates…** in the menu.
+muesli keeps itself up to date, without asking. It looks for a new version every 6 hours, downloads it
+in the background and installs it as soon as it is idle: never while a meeting is being recorded or
+while a finished meeting is still being refined. The app restarts by itself (a second or two) and
+shows **muesli has been updated!** with the new version.
+
+- To look right away, choose **Check for Updates…** in the menu.
+- While a downloaded update waits for a meeting to end, the menu shows **Restart to Update**. You don't
+  need to click it; it is there if you want the update the moment the meeting is over.
+- Quitting muesli also installs a downloaded update.
 
 ## Permissions
 

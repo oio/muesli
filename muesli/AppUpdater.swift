@@ -36,27 +36,160 @@ enum UpdatePolicy {
         userInitiated || !meetingActive
     }
 
-    static func menuTitle(pendingVersion: String?) -> String {
-        if let pendingVersion { "Install Update (\(pendingVersion))…" } else { "Check for Updates…" }
+    /// `readyVersion`: an update that is downloaded and waits for muesli to be
+    /// idle. `pendingVersion`: one that Sparkle's own window offers (the
+    /// fallback when an update cannot be installed silently).
+    static func menuTitle(readyVersion: String? = nil, pendingVersion: String?) -> String {
+        if let readyVersion {
+            "Restart to Update (\(readyVersion))"
+        } else if let pendingVersion {
+            "Install Update (\(pendingVersion))…"
+        } else {
+            "Check for Updates…"
+        }
+    }
+
+    static let lastLaunchedVersionKey = "lastLaunchedVersion"
+    static let updatedMessage = "muesli has been updated!"
+
+    /// The version to announce after a launch, or nil when there is nothing to
+    /// say: the first launch ever, the same version as last time, or an older
+    /// one (someone put an earlier build back). `ranBefore` covers a copy from
+    /// before muesli remembered its version: it has run, so this is an update.
+    static func updatedVersion(last: String?, current: String, ranBefore: Bool = false) -> String? {
+        guard !current.isEmpty else { return nil }
+        guard let last else { return ranBefore ? current : nil }
+        return last.compare(current, options: .numeric) == .orderedAscending ? current : nil
+    }
+
+    /// Call once per launch: remembers `current` and returns the version to
+    /// announce, if this launch is the first one of a newer version.
+    static func noteLaunch(current: String?, defaults: UserDefaults) -> String? {
+        guard let current, !current.isEmpty else { return nil }
+        let last = defaults.string(forKey: lastLaunchedVersionKey)
+        // Sparkle writes this key on its first check, so it is there on any
+        // copy that has run before and absent on a first launch.
+        let ranBefore = defaults.object(forKey: "SULastCheckTime") != nil
+        defaults.set(current, forKey: lastLaunchedVersionKey)
+        return updatedVersion(last: last, current: current, ranBefore: ranBefore)
+    }
+}
+
+/// Why a downloaded update cannot be installed right now. Installing relaunches
+/// the app, so it waits for all of these.
+enum UpdateBlocker: Equatable {
+    /// A meeting is starting, recording or being finalized.
+    case meeting
+    /// A finished meeting is being transcribed again; a relaunch would give
+    /// that up (the job is not picked up again after a restart).
+    case refining
+    /// Someone is typing in Settings or in the meeting-name prompt.
+    case windowOpen
+
+    func waitMessage(version: String) -> String {
+        switch self {
+        case .meeting: "muesli \(version) installs after the meeting"
+        case .refining: "muesli \(version) installs after the refinement"
+        case .windowOpen: "muesli \(version) installs when its window is closed"
+        }
+    }
+}
+
+/// Holds a downloaded update until muesli is idle. No Sparkle in here: the
+/// install is a closure, so the waiting can be tested.
+@MainActor
+final class DeferredInstall {
+    enum Outcome: Equatable {
+        case nothingPending
+        case started
+        case waiting
+        case blocked(UpdateBlocker)
+    }
+
+    /// A scheduled install needs this many idle polls in a row, so it does not
+    /// slip into the moment between two states (a meeting about to start, a
+    /// refinement about to be queued) or cover the "meeting saved" note.
+    static let idlePollsNeeded = 2
+
+    private let blocker: () -> UpdateBlocker?
+    private var install: (() -> Void)?
+    private var idlePolls = 0
+    private(set) var version: String?
+
+    var isPending: Bool { install != nil }
+
+    init(blocker: @escaping () -> UpdateBlocker?) {
+        self.blocker = blocker
+    }
+
+    func hold(version: String, install: @escaping () -> Void) {
+        self.version = version
+        self.install = install
+        idlePolls = 0
+    }
+
+    /// The timer's question: is it time? Runs the install after enough idle
+    /// polls in a row; anything in the way starts the count again.
+    @discardableResult
+    func poll() -> Outcome {
+        guard install != nil else { return .nothingPending }
+        if let blocker = blocker() {
+            idlePolls = 0
+            return .blocked(blocker)
+        }
+        idlePolls += 1
+        guard idlePolls >= Self.idlePollsNeeded else { return .waiting }
+        return start()
+    }
+
+    /// The person chose "Restart to Update": no waiting for idle polls, and an
+    /// open window does not count (they asked). A meeting or a refinement
+    /// still does.
+    @discardableResult
+    func installNow() -> Outcome {
+        guard install != nil else { return .nothingPending }
+        if let blocker = blocker(), blocker != .windowOpen { return .blocked(blocker) }
+        return start()
+    }
+
+    private func start() -> Outcome {
+        let run = install
+        install = nil
+        version = nil
+        idlePolls = 0
+        run?()
+        return .started
     }
 }
 
 @MainActor
 final class AppUpdater: NSObject {
+    private static let silentUpdatesKey = "silentUpdatesSwitchedOn"
+    private static let pollInterval: TimeInterval = 5
+
     private let log = Logger(subsystem: "studio.oio.muesli", category: "Update")
     private var controller: SPUStandardUpdaterController?
-    private let meetingActive: () -> Bool
-    /// Version of an update found by a scheduled check and not installed yet.
+    private let blocker: () -> UpdateBlocker?
+    private let deferred: DeferredInstall
+    private var pollTimer: Timer?
+    /// Version of an update that Sparkle's own window offers and that is not
+    /// installed yet (only when an update cannot be installed silently).
     private(set) var pendingVersion: String?
 
     /// Whether this build can update itself (false for Debug builds and for a
     /// build whose Info.plist still has the placeholder key).
     var isAvailable: Bool { controller != nil }
-    var canCheckForUpdates: Bool { controller?.updater.canCheckForUpdates ?? false }
-    var menuTitle: String { UpdatePolicy.menuTitle(pendingVersion: pendingVersion) }
+    /// Whether the menu item does anything right now.
+    var canCheckForUpdates: Bool {
+        deferred.isPending || (controller?.updater.canCheckForUpdates ?? false)
+    }
+    var menuTitle: String {
+        UpdatePolicy.menuTitle(readyVersion: deferred.version, pendingVersion: pendingVersion)
+    }
 
-    init(bundle: Bundle = .main, meetingActive: @escaping () -> Bool) {
-        self.meetingActive = meetingActive
+    init(bundle: Bundle = .main, blocker: @escaping () -> UpdateBlocker?) {
+        self.blocker = blocker
+        self.deferred = DeferredInstall(blocker: blocker)
         super.init()
         #if DEBUG
         // A Debug build has version 1.0 (1): it would offer every release.
@@ -72,21 +205,71 @@ final class AppUpdater: NSObject {
                                                       updaterDelegate: self,
                                                       userDriverDelegate: self)
         self.controller = controller
+        // Sparkle reads SUAutomaticallyUpdate from the user defaults before the
+        // Info.plist, and a copy that installed an update through Sparkle's
+        // window may have "no" stored there. Switch it on once; a later choice
+        // made in that window is kept.
+        let defaults = UserDefaults.standard
+        if !defaults.bool(forKey: Self.silentUpdatesKey) {
+            controller.updater.automaticallyDownloadsUpdates = true
+            defaults.set(true, forKey: Self.silentUpdatesKey)
+        }
         controller.startUpdater()
         #endif
     }
 
-    /// Menu action. With an update already found, this brings its window forward.
+    /// Menu action. A downloaded update is installed (unless a meeting or a
+    /// refinement is in the way); otherwise this checks, or brings the window
+    /// of an update Sparkle already offers forward.
     func checkForUpdates() {
-        NSApp.activate(ignoringOtherApps: true)
-        controller?.checkForUpdates(nil)
+        let version = deferred.version ?? ""
+        switch deferred.installNow() {
+        case .started:
+            stopPolling()
+            log.info("installing \(version, privacy: .public): chosen in the menu")
+            HUD.shared.show("updating muesli…", delay: 5)
+        case .blocked(let blocker):
+            HUD.shared.show(blocker.waitMessage(version: version), delay: 4)
+        case .waiting, .nothingPending:
+            NSApp.activate(ignoringOtherApps: true)
+            controller?.checkForUpdates(nil)
+        }
+    }
+
+    /// Keeps `install` until muesli is idle and asks every few seconds.
+    private func hold(version: String, install: @escaping () -> Void) {
+        deferred.hold(version: version, install: install)
+        guard pollTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.pollInterval, repeats: true) { [weak self] _ in
+            MainActor.assumeIsolated { self?.pollDeferred() }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        pollTimer = timer
+    }
+
+    private func pollDeferred() {
+        let version = deferred.version ?? ""
+        switch deferred.poll() {
+        case .started:
+            stopPolling()
+            log.info("installing \(version, privacy: .public): muesli is idle")
+        case .nothingPending:
+            stopPolling()
+        case .waiting, .blocked:
+            break
+        }
+    }
+
+    private func stopPolling() {
+        pollTimer?.invalidate()
+        pollTimer = nil
     }
 }
 
 extension AppUpdater: SPUUpdaterDelegate {
     nonisolated func updater(_ updater: SPUUpdater, mayPerform updateCheck: SPUUpdateCheck) throws {
         let allowed = MainActor.assumeIsolated {
-            UpdatePolicy.mayCheck(userInitiated: updateCheck == .updates, meetingActive: meetingActive())
+            UpdatePolicy.mayCheck(userInitiated: updateCheck == .updates, meetingActive: blocker() == .meeting)
         }
         if !allowed {
             throw NSError(domain: "studio.oio.muesli.update", code: 1, userInfo: [
@@ -94,11 +277,43 @@ extension AppUpdater: SPUUpdaterDelegate {
             ])
         }
     }
+
+    /// An update was downloaded in the background and would be installed when
+    /// muesli quits, which a menu-bar app rarely does. Returning true hands the
+    /// install to us: it runs as soon as muesli is idle, without a window, and
+    /// the app relaunches. Sparkle still installs it if muesli quits first.
+    nonisolated func updater(_ updater: SPUUpdater, willInstallUpdateOnQuit item: SUAppcastItem,
+                             immediateInstallationBlock immediateInstallHandler: @escaping () -> Void) -> Bool {
+        let version = item.displayVersionString
+        nonisolated(unsafe) let install = immediateInstallHandler
+        MainActor.assumeIsolated {
+            log.info("update \(version, privacy: .public) downloaded; installs when muesli is idle")
+            hold(version: version, install: install)
+        }
+        return true
+    }
+
+    /// The last stop before the app is asked to quit for an install, whichever
+    /// way it was started (also "Install and Relaunch" in Sparkle's window). If
+    /// a meeting began in the meantime, the relaunch waits for it.
+    nonisolated func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
+                             untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
+        let version = item.displayVersionString
+        nonisolated(unsafe) let install = installHandler
+        return MainActor.assumeIsolated {
+            guard let blocker = blocker(), blocker != .windowOpen else { return false }
+            log.info("relaunch for \(version, privacy: .public) postponed: muesli is busy")
+            hold(version: version, install: install)
+            HUD.shared.show(blocker.waitMessage(version: version), delay: 4)
+            return true
+        }
+    }
 }
 
-/// muesli has no Dock icon, so an update window opened by a scheduled check can
-/// end up behind other windows. Sparkle asks such apps to remind the user
-/// themselves: the HUD says so once, and the menu item names the update.
+/// Only for an update that cannot be installed silently (Sparkle then shows
+/// its own window). muesli has no Dock icon, so that window can end up behind
+/// other windows. Sparkle asks such apps to remind the user themselves: the
+/// HUD says so once, and the menu item names the update.
 extension AppUpdater: SPUStandardUserDriverDelegate {
     nonisolated var supportsGentleScheduledUpdateReminders: Bool { true }
 

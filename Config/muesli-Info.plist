@@ -28,6 +28,13 @@
 	<true/>
 	<key>SUEnableAutomaticChecks</key>
 	<true/>
+	<!-- Updates are downloaded and installed without asking (AppUpdater.swift installs one as soon
+	     as no meeting is being recorded or refined, and the app relaunches). The checks above still
+	     apply to every download. -->
+	<key>SUAllowsAutomaticUpdates</key>
+	<true/>
+	<key>SUAutomaticallyUpdate</key>
+	<true/>
 	<key>SUScheduledCheckInterval</key>
 	<integer>21600</integer>
 </dict>

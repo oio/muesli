@@ -78,10 +78,15 @@ final class AppModel {
 
     /// Launch work: say whether the gateway is set up, and fetch the speaker
     /// model in the background so the first meeting does not wait for it.
-    func warmUp() async {
-        HUD.shared.show(gateway.isConfigured
-                        ? "muesli ready"
-                        : "muesli · set the gateway in Settings", delay: 2.5)
+    /// `updatedTo`: this is the first launch after an update to that version.
+    func warmUp(updatedTo: String? = nil) async {
+        if let updatedTo {
+            HUD.shared.show(UpdatePolicy.updatedMessage, preview: "now version \(updatedTo)", delay: 5)
+        } else {
+            HUD.shared.show(gateway.isConfigured
+                            ? "muesli ready"
+                            : "muesli · set the gateway in Settings", delay: 2.5)
+        }
         do {
             try await meeting.diarization.load()
             log.info("Speaker model loaded")
