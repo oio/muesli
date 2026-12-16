@@ -16,7 +16,7 @@ Python standard library only (3.11+).
 | `muesli_gateway/keys.py` | key store (hashes only) and the `muesli-keys` command |
 | `muesli_gateway/wav.py` | accepts only 16 kHz mono 16-bit PCM WAV; rewrites it before it goes upstream |
 | `muesli_gateway/refine.py` | refine jobs: the queue, the one worker, the results, the client of the refine service |
-| `muesli_gateway/limits.py` | per-key rate limit, daily audio cap, requests in work |
+| `muesli_gateway/limits.py` | per-key rate limit, daily audio cap, requests in work; wrong keys per client address |
 | `muesli_gateway/upstream.py` | client of the stt-server; maps failures to 502 / 503 |
 | `muesli_gateway/releases.py` | the names of the release files (`appcast.xml`, `muesli-<version>.dmg`) and how one is opened |
 | `muesli_gateway/mirror.py` | the release mirror: latest GitHub release → the folder the gateway serves |
@@ -60,6 +60,30 @@ missing, not valid, or readable by others lets nobody in.
 | the upstream's answer | 120 s per piece (`502`); audio goes in pieces of at most 300 s |
 
 The limits live in memory: a restart forgets the counts.
+
+### Wrong keys
+
+| `MUESLI_<NAME>` | default | |
+|---|---|---|
+| `FAILURE_LIMIT` | 10 | different wrong keys from one address that start a block (at most 32) |
+| `FAILURE_WINDOW` | 600 | seconds within which they count |
+| `FAILURE_BLOCK` | 900 | seconds the block lasts |
+| `FAILURE_TRACKED` | 10000 | addresses remembered at most; the one that failed longest ago is dropped first |
+
+The same wrong key sent again counts once, and a missing or empty key is one value, so an app with a
+mistyped or revoked key does not block the people who share its address. **A right key always
+passes**, also from a blocked address. While blocked, a request from the address with a wrong or
+missing key gets `429 too_many_failures` with `Retry-After` instead of `401`, and at most 1 s of its
+body is taken. Requests during a block do not lengthen it. A right key from an address that is not
+blocked clears its count. The download routes are neither counted nor blocked.
+
+The limit is narrow: a flood that repeats one key, or sends none, is never blocked, and neither is
+a flood from many addresses. It is not there against guessing (keys are 256 bits).
+
+The address is Cloudflare's `CF-Connecting-IP` header, believed only when the TCP peer is loopback.
+Without one valid header, requests share a single bucket. An IPv6 client is counted as its /64.
+People behind one public address share a count. **A proxy other than Cloudflare's must set this
+header itself and overwrite what the client sent**, or a client can pick its own address.
 
 **The daily audio cap is best-effort, not a budget.** It is checked against the audio already
 finished, and a request's own length is added only when it succeeds: the request that crosses the
@@ -206,6 +230,7 @@ Never audio, transcript text, a key, a job id, a path or a query. These are all 
 | request (one per request) | `ts`, `status` (499: the client went away), `ms`, `key` (key id, `-` when none was accepted), `route` (`transcribe`, `health`, `refine_submit`, `refine_get`, `refine_cancel`, `appcast`, `download`, `download_latest`, `other`), `bytes`, `audio_s`, and on 502/503 `why` (the kind of failure, such as `HTTP 500`, `timed out`, `no connection: ConnectionRefusedError`; never the upstream's words). On the download routes also `sent` (bytes of the file sent), and `why: "timeout"` when a download was cut at `download_timeout` |
 | refine job (one per job that ran) | `ts`, `event: "refine_job"`, `key`, `result` (`done`, `failed`, `cancelled`), `error` (`""`, `model_error`, `timeout`, `upstream_unavailable`), `why` (as above), `audio_s`, `ms` |
 | key store problem | `ts`, `event: "key_store_error"`, `why` |
+| address blocked (once per block) | `ts`, `event: "blocked"`, `client` (12 hex digits of a hash of the address, salted anew at each start), `seconds` |
 | handler error | `ts`, `event: "handler_error"`, `kind` (the exception's class name) |
 
 The mirror writes its own log (`release-mirror.log` when deployed), one line per run: `ts`,
@@ -225,6 +250,7 @@ One module at a time, from this folder:
 python3 -B -m unittest tests.test_keys
 python3 -B -m unittest tests.test_wav
 python3 -B -m unittest tests.test_limits
+python3 -B -m unittest tests.test_failures
 python3 -B -m unittest tests.test_upstream
 python3 -B -m unittest tests.test_server
 python3 -B -m unittest tests.test_refine

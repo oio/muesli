@@ -28,7 +28,7 @@ class ServerCase(unittest.TestCase):
 
 class AuthTest(ServerCase):
     def test_missing_unknown_and_revoked_keys_get_the_same_401(self):
-        gateway = self.start()
+        gateway = self.start(failure_limit=100)  # the block: test_failures
         _, unknown = keys.new_key()
         _, revoked = keys.add(gateway.store, "gone")
         keys.revoke(gateway.store, "gone")

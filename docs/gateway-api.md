@@ -13,6 +13,12 @@ Every request carries `Authorization: Bearer <key>`. Keys are personal (one per 
 revocable. A missing, unknown or revoked key gets `401 {"error":"unauthorized"}`; the response never
 says which.
 
+Too many different wrong keys from one client address (by default 10 within 10 minutes; no key counts
+as one) block it for a while (by default 15 minutes): a `/v1/` request from it with a wrong or missing
+key then gets `429 {"error":"too_many_failures"}` instead of `401`, with a `Retry-After` header in
+seconds, the time left of the block. A right key always passes, and the download routes are not
+affected. Clients should show `too_many_failures` as a problem with the key, not as a rate limit.
+
 ## POST /v1/transcribe
 - Body: `Content-Type: audio/wav`, 16 kHz mono 16-bit PCM WAV (what MeetingSession chunks already are).
 - Query (optional): `language=<iso code>` hint; omitted = auto.

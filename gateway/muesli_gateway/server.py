@@ -57,6 +57,13 @@ class Config:
         "max_connections": 32,
         "health_per_minute": 30.0,
         "health_burst": 10,
+        # Wrong keys, per client address: this many different ones within the window (no
+        # key is one) block the address for a while: its refused requests get 429
+        # too_many_failures. A right key always passes.
+        "failure_limit": 10,             # at most 32
+        "failure_window": 600.0,         # seconds
+        "failure_block": 900.0,          # seconds
+        "failure_tracked": 10000,        # addresses remembered at most
         # Refine jobs (contract v1.1): one window of a finished meeting each.
         "refine_url": "http://127.0.0.1:8497",   # the tunnel to the refine service
         "refine_model": "nemotron-3.5-transcribe-30b-a4b-nvfp4",
@@ -122,6 +129,9 @@ class Gateway:
                                           config.upstream_timeout)
         self.rate = limits.RateLimiter(config.rate_per_minute, config.rate_burst, clock)
         self.health_rate = limits.RateLimiter(config.health_per_minute, config.health_burst, clock)
+        self.failures = limits.FailureLimiter(
+            config.failure_limit, config.failure_window, config.failure_block,
+            config.failure_tracked, clock)
         self.daily = limits.AudioCap(config.daily_audio, clock=clock)
         self.in_flight = limits.InFlight(config.key_concurrency)
         self.slots = threading.BoundedSemaphore(config.concurrency)
@@ -220,6 +230,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         started = time.monotonic()
         self.close_connection = True
         self.record = {"key": "-", "route": "other", "bytes": 0, "audio_s": 0}
+        self.refused_blocked = False
         self.unread = self.declared_length() or 0
         try:
             try:
@@ -253,6 +264,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 self.record.update(route="download", sent=0)
                 raise Reply(404, "not_found")
             return self.release_file(method, path)
+        client = None
+        if path.startswith("/v1/"):
+            client = limits.client_address(self.client_address[0],
+                                           self.headers.get_all("CF-Connecting-IP", []))
+            # Until a right key shows otherwise, a blocked address's body gets the short drain.
+            self.refused_blocked = bool(self.gateway.failures.blocked(client))
         routes = {"/v1/transcribe": ("POST", "transcribe", self.transcribe),
                   "/v1/health": ("GET", "health", self.health),
                   JOBS_PATH: ("POST", "refine_submit", self.refine_submit)}
@@ -273,9 +290,18 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Reply(405, "method_not_allowed",
                         Allow="GET, DELETE" if name == "refine_get" else allowed)
         scheme, _, presented = self.headers.get("Authorization", "").partition(" ")
-        key_id = self.gateway.keys.verify(presented.strip() if scheme.lower() == "bearer" else "")
+        presented = presented.strip() if scheme.lower() == "bearer" else ""
+        key_id = self.gateway.keys.verify(presented)
+        failures = self.gateway.failures
         if not key_id:
+            wait = failures.blocked(client)
+            if wait:
+                raise Reply(429, "too_many_failures", Retry_After=wait)
+            if failures.fail(client, presented):
+                log(event="blocked", client=failures.tag(client), seconds=round(failures.block))
             raise Reply(401, "unauthorized", WWW_Authenticate="Bearer")
+        self.refused_blocked = False
+        failures.clear(client)
         self.record["key"] = key_id
         return action(key_id)
 
@@ -519,14 +545,15 @@ class Handler(http.server.BaseHTTPRequestHandler):
         Closing with unread data makes the kernel reset the connection, and
         the client may then never see the answer. Bounded: a known key may
         finish an upload a little over the limit, anyone else gets 64 KiB,
-        and nobody more than 5 seconds.
+        and nobody more than 5 seconds (a blocked address: 1 second).
         """
         if getattr(self, "waiting_for_continue", False) and self.unread:
             return  # it was told not to send
         cap = 32 * MIB if self.record["key"] != "-" else 64 * 1024
         left = min(self.unread, cap)
-        deadline = time.monotonic() + 5
-        self.connection.settimeout(2)
+        seconds = 1 if self.refused_blocked else 5
+        deadline = time.monotonic() + seconds
+        self.connection.settimeout(min(seconds, 2))
         try:
             while left > 0 and time.monotonic() < deadline:
                 part = self.rfile.read1(min(left, 256 * 1024))
