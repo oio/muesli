@@ -136,10 +136,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     private func refreshStatusIcon() {
-        let name = model.meeting.isActive ? "record.circle" : "waveform.circle"
-        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: "muesli") else { return }
-        image.isTemplate = true
-        statusItem.button?.image = image
+        statusItem.button?.image = StatusIcon.image(recording: model.meeting.isActive)
     }
 
     @objc private func toggleLaunchAtLogin() {

@@ -117,8 +117,8 @@ scheduled check has found one; greyed out when the build has no updater), **Quit
   answered in `validateMenuItem`.
 - Titles and the Launch at Login checkmark are refreshed in `menuNeedsUpdate`. The login state belongs
   to the OS (`SMAppService.mainApp` in `LoginItem`), not to UserDefaults.
-- The status icon is `waveform.circle` when idle and `record.circle` while a meeting is starting,
-  recording or finalizing.
+- The status icon is a spoon drawn in `StatusIcon.swift` (SF Symbols has none; a template image),
+  with a dot added while a meeting is starting, recording or finalizing.
 - Starting a meeting without a configured gateway shows a HUD message and opens Settings instead of
   recording.
 - Quitting during a meeting is deferred: `applicationShouldTerminate` stops and finalizes the meeting
@@ -736,8 +736,9 @@ Elsewhere:
   `scripts/appcast.sh` and `scripts/verify-update-signature.swift`: the Sparkle signature and
   `appcast.xml`; `scripts/sparkle-keygen.swift`: the update key pair. `.github/workflows/release.yml`:
   the release on a pushed tag (`docs/releasing.md`).
-- `scripts/make-icon.swift`: regenerates the app icon PNGs (ora's shape with a yellow disc, so the two
-  apps can be told apart): `swift scripts/make-icon.swift muesli/Assets.xcassets/AppIcon.appiconset`.
+- `muesli/AppIcon.icon`: the app icon, an Icon Composer file (one full-bleed 1024 px layer, granola
+  bars on beige). macOS 26 masks it to its own shape; for macOS 15 `actool` renders the rounded-square
+  `AppIcon.icns` from it. A plain `.appiconset` with its own margin gets put on a grey plate by macOS 26.
 - `docs/gateway-api.md`: the gateway contract. `gateway/`: the gateway service.
 - `docs/superpowers/`: the original meeting-transcription plan and spec from ora, kept as history. They
   predate the gateway and describe local transcription.
