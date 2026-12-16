@@ -28,7 +28,7 @@ telling the other participants is up to you.
 ## Setup
 
 1. Install the app: download the signed and notarized DMG (`https://muesli.oio.party/download/latest`,
-   see [`docs/install.md`](./install.md)), or build it (see the [README](../README.md)).
+   see [`docs/install.md`](./install.md)), or build it (see [`CLAUDE.md`](../CLAUDE.md)).
 2. Get a personal API key from whoever runs your gateway (for oio's: the oio admin) (the gateway URL defaults to `https://muesli.oio.party`).
 3. Open **Settings…** from the menu-bar icon, paste the URL and the key into the **Gateway** section,
    and press **Test connection**. It should say "connected".
