@@ -1,5 +1,8 @@
 # muesli
 
+**Just like Granola: it records your meetings from your Mac, with no bot joining the call, and gives you
+the transcript. But open source, and the transcription runs on your own server.**
+
 muesli is a macOS menu-bar app that records a meeting and writes a transcript of it. It records your
 microphone and the system audio (the other participants) as two channels, sends the speech in short
 chunks to a **muesli gateway** for transcription, and writes a Markdown transcript, the audio and
