@@ -1,0 +1,9 @@
+#!/usr/bin/env python3
+"""Start the muesli gateway (settings: MUESLI_* environment variables)."""
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from muesli_gateway.server import main  # noqa: E402
+
+sys.exit(main())

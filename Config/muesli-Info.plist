@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>muesli records system audio during meeting recordings so it can transcribe the other participants.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<!-- Sparkle auto-update (docs/releasing.md). SUPublicEDKey is the public half of the key whose
+	     private half is the GitHub secret SPARKLE_ED_PRIVATE_KEY. While it is the placeholder, the
+	     app does not start the updater and scripts/release.sh refuses to make a release. -->
+	<key>SUFeedURL</key>
+	<string>https://muesli.oio.party/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>Ndnx+IROFzTQmSBTLu4bWZgh4xKlP2NQqBubjZf2Sew=</string>
+	<!-- The feed must carry Sparkle's signature (scripts/appcast.sh signs it with the same key), so
+	     nothing between the release and this Mac (the mirror, the CDN) can change what
+	     is offered. Sparkle requires SUVerifyUpdateBeforeExtraction with it: the downloaded DMG's
+	     signature is checked before it is opened. Signed feeds: Sparkle 2.9; that key: Sparkle 2.7.
+	     A copy with these two keys cannot read an unsigned feed: every release from 1.0.2 on must
+	     have a signed one (docs/releasing.md, "The update feed"). -->
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUVerifyUpdateBeforeExtraction</key>
+	<true/>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>21600</integer>
+</dict>
+</plist>

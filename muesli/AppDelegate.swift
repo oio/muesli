@@ -1,0 +1,220 @@
+//
+//  AppDelegate.swift
+//  muesli
+//
+
+import AppKit
+import SwiftUI
+import os
+
+@MainActor
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenuItemValidation {
+    static weak var shared: AppDelegate?
+
+    private let log = Logger(subsystem: "studio.oio.muesli", category: "App")
+    private(set) var model: AppModel!
+    private var statusItem: NSStatusItem!
+    private var settingsWindow: NSWindow?
+    private var loginItem: NSMenuItem?
+    private var updater: AppUpdater!
+    private let updateItem = NSMenuItem(title: "Check for Updates…",
+                                        action: #selector(checkForUpdates), keyEquivalent: "")
+    private var terminationPending = false
+    private let meetingItem = NSMenuItem(title: "Start Meeting Recording",
+                                         action: #selector(toggleMeeting), keyEquivalent: "")
+    /// Visible only while a meeting is recording with its HUD minimized.
+    private let showMeetingHUDItem = NSMenuItem(title: "Show Meeting HUD",
+                                                action: #selector(showMeetingHUD), keyEquivalent: "")
+
+    private let screenshotItem = NSMenuItem(title: "Take Screenshot",
+                                            action: #selector(takeScreenshot), keyEquivalent: "")
+
+    func applicationDidFinishLaunching(_ note: Notification) {
+        // Unit-test run: the test bundle injects into this app as TEST_HOST.
+        // Don't spin up the HUD or any model — tests only need the module loaded.
+        let env = ProcessInfo.processInfo.environment
+        if env["XCTestConfigurationFilePath"] != nil || env["XCTestBundlePath"] != nil
+            || env["XCTestSessionIdentifier"] != nil {
+            return
+        }
+
+        AppDelegate.shared = self
+
+        model = AppModel()
+        model.startHotKey()
+        Task { await model.warmUp() }
+        updater = AppUpdater(meetingActive: { [weak self] in self?.model.meeting.isActive ?? false })
+
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        refreshStatusIcon()
+        model.meeting.onStateChange = { [weak self] in self?.refreshStatusIcon() }
+        statusItem.menu = buildMenu()
+    }
+
+    private func buildMenu() -> NSMenu {
+        let m = NSMenu()
+        meetingItem.target = self
+        m.addItem(meetingItem)
+        showMeetingHUDItem.isHidden = true
+        m.addItem(showMeetingHUDItem)
+        screenshotItem.target = self
+        m.addItem(screenshotItem)
+        m.addItem(withTitle: "System Audio Privacy…",
+                  action: #selector(openSystemAudioPrivacy), keyEquivalent: "")
+        m.addItem(.separator())
+        m.addItem(withTitle: "Settings…",            action: #selector(openSettings), keyEquivalent: ",")
+        m.addItem(.separator())
+        let login = NSMenuItem(title: "Launch at Login", action: #selector(toggleLaunchAtLogin), keyEquivalent: "")
+        login.state = LoginItem.isEnabled ? .on : .off
+        m.addItem(login)
+        loginItem = login
+        m.addItem(updateItem)
+        m.addItem(.separator())
+        m.addItem(withTitle: "Quit muesli",          action: #selector(quit),         keyEquivalent: "q")
+        for item in m.items where item.action != nil { item.target = self }
+        m.delegate = self
+        return m
+    }
+
+    /// The menu auto-enables items, so a plain `isEnabled = false` doesn't
+    /// stick — disabled states have to be answered here.
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        switch menuItem.action {
+        case #selector(toggleMeeting): model.meeting.state != .finalizing
+        case #selector(takeScreenshot):
+            if case .recording = model.meeting.state { true } else { false }
+        case #selector(checkForUpdates): updater.canCheckForUpdates
+        default: true
+        }
+    }
+
+    @objc private func toggleMeeting() {
+        let meeting = model.meeting
+        if meeting.isActive {
+            MeetingStartPrompt.shared.dismiss()
+            Task { await meeting.stop() }
+        } else if !model.gateway.isConfigured {
+            // Nothing can be transcribed without the gateway: say so and
+            // open Settings instead of recording into a wall of failures.
+            HUD.shared.show(GatewayError.notConfigured.userMessage, delay: 3)
+            openSettings()
+        } else {
+            // Ask for optional context first ("Interview with Alex") — it
+            // titles the transcript.
+            MeetingStartPrompt.shared.show { context in
+                Task { await meeting.start(context: context) }
+            }
+        }
+    }
+
+    @objc private func takeScreenshot() { model.takeScreenshot() }
+
+    @objc private func checkForUpdates() { updater.checkForUpdates() }
+
+    @objc private func showMeetingHUD() {
+        // The meeting drive tick (~250 ms) re-shows the HUD once un-minimized.
+        model.meeting.hudMinimized = false
+    }
+
+    private func refreshStatusIcon() {
+        let name = model.meeting.isActive ? "record.circle" : "waveform.circle"
+        guard let image = NSImage(systemSymbolName: name, accessibilityDescription: "muesli") else { return }
+        image.isTemplate = true
+        statusItem.button?.image = image
+    }
+
+    @objc private func toggleLaunchAtLogin() {
+        let enabled = LoginItem.toggle()
+        loginItem?.state = enabled ? .on : .off
+    }
+
+    nonisolated func menuNeedsUpdate(_ menu: NSMenu) {
+        MainActor.assumeIsolated {
+            do {
+                // Main status-bar menu about to open: reflect the live login state
+                // (the user may have toggled it in System Settings since launch).
+                self.loginItem?.state = LoginItem.isEnabled ? .on : .off
+                self.updateItem.title = self.updater.menuTitle
+                switch self.model.meeting.state {
+                case .idle:
+                    self.meetingItem.title = "Start Meeting Recording"
+                case .recording:
+                    let seconds = Int(self.model.meeting.elapsed)
+                    self.meetingItem.title = String(format: "Stop Meeting (%02d:%02d)",
+                                                    seconds / 60, seconds % 60)
+                case .finalizing:
+                    self.meetingItem.title = "Finalizing Meeting…"
+                }
+                self.screenshotItem.title = "Take Screenshot (\(self.model.screenshotShortcut.displayString))"
+                self.meetingItem.isEnabled = self.model.meeting.state != .finalizing
+                var hudHidden = false
+                if case .recording = self.model.meeting.state {
+                    hudHidden = self.model.meeting.hudMinimized
+                }
+                self.showMeetingHUDItem.isHidden = !hudHidden
+            }
+        }
+    }
+
+    @objc func openSettings() {
+        if let w = settingsWindow {
+            w.makeKeyAndOrderFront(nil)
+            NSApp.activate(ignoringOtherApps: true)
+            return
+        }
+        let view = ContentView().environment(model)
+        let vc = NSHostingController(rootView: view)
+        let w = NSWindow(contentViewController: vc)
+        w.styleMask = [.titled, .closable, .miniaturizable, .resizable]
+        w.title = "muesli"
+        w.center()
+        w.isReleasedWhenClosed = false
+        w.delegate = SettingsWindowDelegate.shared
+        w.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        settingsWindow = w
+    }
+
+    @objc private func openSystemAudioPrivacy() {
+        guard let url = URL(
+            string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+        ) else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard model != nil, model.meeting.isActive || model.meeting.isRefining else { return .terminateNow }
+        guard !terminationPending else { return .terminateLater }
+        terminationPending = true
+        Task {
+            while model.meeting.isActive {
+                if case .recording = model.meeting.state {
+                    await model.meeting.stop()
+                } else {
+                    try? await Task.sleep(for: .milliseconds(100))
+                }
+            }
+            // A refinement in flight is given up (its job is cancelled on
+            // the gateway); the meeting's saved transcript stays.
+            await model.meeting.abandonRefinements()
+            sender.reply(toApplicationShouldTerminate: true)
+        }
+        return .terminateLater
+    }
+
+    func clearSettingsWindow() {
+        // End editing first so a key typed but not submitted is saved.
+        settingsWindow?.makeFirstResponder(nil)
+        settingsWindow = nil
+    }
+
+    @objc func quit() { NSApp.terminate(nil) }
+}
+
+@MainActor
+final class SettingsWindowDelegate: NSObject, NSWindowDelegate {
+    static let shared = SettingsWindowDelegate()
+    nonisolated func windowWillClose(_ notification: Notification) {
+        Task { @MainActor in AppDelegate.shared?.clearSettingsWindow() }
+    }
+}

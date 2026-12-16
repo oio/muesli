@@ -1,0 +1,35 @@
+# macOS
+.DS_Store
+
+# Xcode — user-specific state
+xcuserdata/
+*.xcuserstate
+*.xcscmblueprint
+*.mode1v3
+*.mode2v3
+*.pbxuser
+*.perspectivev3
+
+# Build output
+build/
+DerivedData/
+*.dSYM
+*.dSYM.zip
+
+# Swift Package Manager
+.build/
+.swiftpm/
+
+# Claude Code local working dirs (worktrees, scratch)
+.claude/
+
+# Local Git worktrees
+.worktrees/
+
+# Release output
+dist/
+build-release/
+
+# Python (gateway)
+__pycache__/
+*.pyc

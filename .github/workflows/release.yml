@@ -1,0 +1,201 @@
+# Release muesli: build, sign, notarize, sign for Sparkle, publish. See docs/releasing.md.
+#
+#   push of a tag vX.Y.Z   full release: a GitHub Release with muesli-X.Y.Z.dmg and appcast.xml.
+#                          The tag must be annotated and signed with the release key;
+#                          any other tag stops in the step "Release tag", before anything is built
+#   Run workflow (manual)  dry run: the same build, signing and notarization, nothing published;
+#                          the DMG and the appcast are kept 3 days as a workflow artifact
+#
+# All the work is in scripts/release.sh, the script that also makes a release on a developer's Mac.
+# This file only prepares what the script expects: the Xcode version, a keychain with the
+# certificate and the notary profile, and the version.
+name: release
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # create the release
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    runs-on: macos-26          # Apple Silicon
+    timeout-minutes: 90
+    env:
+      # mlx-swift 0.31.4 is pinned for Xcode 26.3 (CLAUDE.md, "Build, test, install").
+      DEVELOPER_DIR: /Applications/Xcode_26.3.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0       # the build number counts the commits (scripts/build-number.sh)
+          persist-credentials: false
+
+      # Who may release: only an annotated tag that GitHub verified as signed, with the
+      # release key, by clawdia67. The rule is the mirror's own (gateway/muesli_gateway/mirror.py,
+      # check_tag), asked here before a secret is read or a minute of build is spent. This step
+      # is the second lock: the mirror asks again before it serves a release, and its
+      # settings are not in this repository.
+      - name: Release tag
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MUESLI_MIRROR_REPO: ${{ github.repository }}
+          MUESLI_MIRROR_TAG_SIGNERS: clawdia67
+          # The fingerprint of the release key (SHA256:…, as `ssh-keygen -lf <public key>` prints
+          # it), the same value the mirror is deployed with. While it is empty every tag is
+          # refused here.
+          MUESLI_MIRROR_TAG_KEYS: "SHA256:P+O3Witm+8zQ920NhrUuc/O/GE0+d7zlMRX/uHGp1QM"
+        run: |
+          python3 -I -B gateway/bin/muesli-release-mirror --check-tag "$GITHUB_REF_NAME" \
+            || { echo "::error::tag '$GITHUB_REF_NAME' is not a release tag: it must be annotated and signed with the release key (docs/releasing.md)"; exit 1; }
+
+      - name: Version
+        run: |
+          echo "KEYCHAIN=$RUNNER_TEMP/muesli-signing.keychain-db" >> "$GITHUB_ENV"
+          # Sparkle offers a release only to copies with a lower build number, and 1.0.1 is build 174.
+          BUILD=$(scripts/build-number.sh) || { echo "::error::no usable build number (scripts/build-number.sh)"; exit 1; }
+          [[ $BUILD =~ ^[0-9]+$ && $BUILD -gt 174 ]] \
+            || { echo "::error::build number '$BUILD' is not above 174, the build number of 1.0.1: no installed copy would update"; exit 1; }
+          echo "build number $BUILD"
+          if [[ $GITHUB_REF_TYPE == tag ]]; then
+            [[ $GITHUB_REF_NAME =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] \
+              || { echo "::error::tag '$GITHUB_REF_NAME' is not vX.Y.Z"; exit 1; }
+            echo "MUESLI_VERSION=${GITHUB_REF_NAME#v}" >> "$GITHUB_ENV"
+            echo "PUBLISH=true" >> "$GITHUB_ENV"
+          else
+            echo "MUESLI_VERSION=0.0.0-dryrun.$GITHUB_RUN_NUMBER" >> "$GITHUB_ENV"
+            echo "PUBLISH=false" >> "$GITHUB_ENV"
+          fi
+
+      - name: Toolchain
+        run: |
+          xcodebuild -version
+          xcodebuild -downloadComponent MetalToolchain
+
+      - name: Cache Swift packages
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: build-release/SourcePackages
+          key: spm-xcode26.3-${{ hashFiles('muesli.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved') }}
+
+      - name: Signing keychain
+        env:
+          P12_BASE64: ${{ secrets.MUESLI_DEVID_P12_BASE64 }}
+          P12_PASSWORD: ${{ secrets.MUESLI_DEVID_P12_PASSWORD }}
+        run: |
+          [[ -n $P12_BASE64 ]] || { echo "::error::secret MUESLI_DEVID_P12_BASE64 is not set"; exit 1; }
+          KEYCHAIN_PASSWORD=$(openssl rand -base64 32)
+          security create-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$KEYCHAIN"
+          security unlock-keychain -p "$KEYCHAIN_PASSWORD" "$KEYCHAIN"
+          P12="$RUNNER_TEMP/devid.p12"
+          printf '%s' "$P12_BASE64" | base64 --decode > "$P12"
+          security import "$P12" -P "$P12_PASSWORD" -f pkcs12 -k "$KEYCHAIN" \
+            -T /usr/bin/codesign -T /usr/bin/security
+          rm -f "$P12"
+          security set-key-partition-list -S apple-tool:,apple: -s -k "$KEYCHAIN_PASSWORD" "$KEYCHAIN" > /dev/null
+          # Put it on the search list (keeping the runner's own keychains) so codesign finds the identity.
+          security list-keychains -d user | tr -d '"' | xargs security list-keychains -d user -s "$KEYCHAIN"
+          # The identity and the team id come from the certificate, so they need no secrets of their own.
+          IDENTITY=$(security find-identity -v -p codesigning "$KEYCHAIN" \
+            | sed -nE 's/.*"(Developer ID Application: .*)"$/\1/p' | head -n 1)
+          [[ -n $IDENTITY ]] || { echo "::error::no valid Developer ID Application identity in the .p12"; exit 1; }
+          TEAM_ID=$(sed -nE 's/.*\(([A-Z0-9]{10})\)$/\1/p' <<< "$IDENTITY")
+          [[ -n $TEAM_ID ]] || { echo "::error::no team id in the identity name"; exit 1; }
+          echo "MUESLI_SIGN_IDENTITY=$IDENTITY" >> "$GITHUB_ENV"
+          echo "MUESLI_TEAM_ID=$TEAM_ID" >> "$GITHUB_ENV"
+
+      - name: Notary profile
+        env:
+          P8_BASE64: ${{ secrets.MUESLI_NOTARY_KEY_P8_BASE64 }}
+          KEY_ID: ${{ secrets.MUESLI_NOTARY_KEY_ID }}
+          ISSUER_ID: ${{ secrets.MUESLI_NOTARY_ISSUER_ID }}
+        run: |
+          [[ -n $P8_BASE64 && -n $KEY_ID && -n $ISSUER_ID ]] \
+            || { echo "::error::the MUESLI_NOTARY_* secrets are not all set"; exit 1; }
+          P8="$RUNNER_TEMP/notary.p8"
+          printf '%s' "$P8_BASE64" | base64 --decode > "$P8"
+          # store-credentials checks the key with Apple before it saves the profile.
+          xcrun notarytool store-credentials muesli-notary \
+            --key "$P8" --key-id "$KEY_ID" --issuer "$ISSUER_ID" --keychain "$KEYCHAIN"
+          rm -f "$P8"
+
+      - name: Build, sign, notarize
+        env:
+          MUESLI_NOTARY_PROFILE: muesli-notary
+          MUESLI_NOTARY_KEYCHAIN: ${{ env.KEYCHAIN }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          [[ -n $SPARKLE_ED_PRIVATE_KEY ]] || { echo "::error::secret SPARKLE_ED_PRIVATE_KEY is not set"; exit 1; }
+          scripts/release.sh
+          test -f "dist/muesli-$MUESLI_VERSION.dmg"
+          test -f dist/appcast.xml
+          cat dist/appcast.xml
+
+      # The last look before anything is published, at the two files exactly as they will be
+      # released. An installed copy takes only a feed signed with the update key
+      # (SURequireSignedFeed), and the mirror serves only a feed of the expected shape.
+      - name: Verify the signed feed
+        run: |
+          DMG="dist/muesli-$MUESLI_VERSION.dmg"
+          BUILT=build-release/Build/Products/Release/muesli.app/Contents/Info.plist
+          # The key from the repository, not from the build: the one the next release will carry too.
+          PUBLIC_KEY=$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' Config/muesli-Info.plist)
+          [[ $(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' "$BUILT") == "$PUBLIC_KEY" ]] \
+            || { echo "::error::the built app does not carry the SUPublicEDKey of Config/muesli-Info.plist"; exit 1; }
+          for key in SURequireSignedFeed SUVerifyUpdateBeforeExtraction; do
+            [[ $(/usr/libexec/PlistBuddy -c "Print :$key" "$BUILT") == true ]] \
+              || { echo "::error::the built app does not set $key"; exit 1; }
+          done
+          swift scripts/verify-update-signature.swift --feed dist/appcast.xml "$PUBLIC_KEY" "$DMG" \
+            || { echo "::error::dist/appcast.xml is not signed with the update key, or does not offer $DMG"; exit 1; }
+          echo "the feed is signed with the update key and offers $DMG"
+          if [[ $PUBLISH == true ]]; then
+            # A dry run's DMG has a name the mirror never serves, so only a release is asked about.
+            python3 -I -B gateway/bin/muesli-release-mirror --check dist/appcast.xml "$DMG" \
+              || { echo "::error::the mirror would refuse this release (gateway/muesli_gateway/mirror.py, check_appcast)"; exit 1; }
+          fi
+
+      - name: Publish the GitHub Release
+        if: env.PUBLISH == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" \
+            "dist/muesli-$MUESLI_VERSION.dmg" dist/appcast.xml \
+            --repo "$GITHUB_REPOSITORY" --verify-tag \
+            --title "muesli $MUESLI_VERSION" --generate-notes
+
+      - name: Keep the dry-run build
+        if: env.PUBLISH == 'false'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: muesli-${{ env.MUESLI_VERSION }}
+          path: |
+            dist/muesli-${{ env.MUESLI_VERSION }}.dmg
+            dist/appcast.xml
+          retention-days: 3
+          if-no-files-found: error
+
+      - name: Keep the logs of a failed run
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: logs
+          path: |
+            build-release/xcodebuild.log
+            build-release/notary.log
+          retention-days: 7
+          if-no-files-found: ignore
+
+      - name: Remove the keychain
+        if: always()
+        run: |
+          security delete-keychain "$KEYCHAIN" 2>/dev/null || true
+          rm -f "$RUNNER_TEMP/devid.p12" "$RUNNER_TEMP/notary.p8"

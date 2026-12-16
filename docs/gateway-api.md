@@ -1,0 +1,115 @@
+# muesli gateway API, v1
+
+The muesli app sends meeting audio chunks to the gateway. The gateway checks a per-person
+API key, forwards the audio to a transcription server (an mlx-audio stt-server running Parakeet v3)
+that it reaches on a loopback address, and returns the transcript. It stores no audio and no transcript; its log holds metadata only (key id, sizes, durations, status,
+latency; the exact event schemas are in `gateway/README.md`).
+
+Base URL: configurable in the app (Settings > Gateway). The default is oio's gateway,
+`https://muesli.oio.party`; the service in `gateway/` can be run anywhere (`gateway/README.md`).
+
+## Auth
+Every request carries `Authorization: Bearer <key>`. Keys are personal (one per team member) and
+revocable. A missing, unknown or revoked key gets `401 {"error":"unauthorized"}`; the response never
+says which.
+
+## POST /v1/transcribe
+- Body: `Content-Type: audio/wav`, 16 kHz mono 16-bit PCM WAV (what MeetingSession chunks already are).
+- Query (optional): `language=<iso code>` hint; omitted = auto.
+- Limits: body at most 25 MiB (`413 {"error":"too_large"}`); audio at most 10 minutes
+  (`413 {"error":"too_long"}`); not a valid WAV of that format: `415 {"error":"unsupported_audio"}`.
+- Missing `Content-Length` (chunked upload): `411 {"error":"length_required"}`; an upload that stalls
+  (20 s without data, or 120 s in total): `408 {"error":"timeout"}`.
+- Rate limit per key: `429 {"error":"rate_limited"}` with a `Retry-After` header in seconds.
+- The transcription server down or unreachable: `503 {"error":"upstream_unavailable"}` with `Retry-After`.
+  Upstream error or timeout: `502 {"error":"upstream_error"}`.
+- 200 response:
+```json
+{
+  "text": "full transcript of the chunk",
+  "sentences": [ { "text": "First sentence.", "start": 0.48, "end": 2.91 } ],
+  "duration": 29.7,
+  "model": "parakeet-tdt-0.6b-v3"
+}
+```
+`start`/`end` are seconds from the start of the uploaded chunk. `sentences` may be empty for
+silence; `text` is then "".
+
+## GET /v1/health
+With a valid key: `200 {"ok":true,"upstream":"up"|"down"}`. Used by the app's "Test connection".
+
+## Client rules (app side)
+- Retry 429/502/503 with backoff (honour Retry-After); never drop a chunk silently: a chunk that still
+  fails is marked in the transcript (`[hh:mm:ss] … transcription failed …`) and retried at finalize
+  from the meeting WAV.
+- 401 stops sending and tells the user to check the API key in Settings.
+
+---
+
+# v1.1: refine jobs (Nemotron 3.5 Transcribe, after the meeting)
+
+As in ora, Parakeet stays the live engine and, after each meeting, the recording is re-transcribed
+with NVIDIA Nemotron 3.5 Transcribe 30B-A4B (NVFP4), on the **transcription server**, not on the
+laptop. The reference implementation is ora's `NemotronRefiner.swift` (ora commit 941a6a2), which
+runs the model locally.
+
+Split of work: the **server** runs the model on one window of audio, including ora's loop handling
+(token limit / `isLooped` / text without word timings → re-run as 5-minute pieces; a piece that still
+loops is skipped and reported). The **app** cuts the meeting into windows, sends them one at a time,
+and does the labelling (You vs remote by mic/system loudness, Sortformer spans, <3-word smoothing),
+exactly as ora's `TranscriptRefinement.label`, since it alone has the two channels and the spans.
+
+Jobs are asynchronous because one window takes minutes and a proxy in front of the gateway (Cloudflare, for oio's) cuts requests at about 100 s.
+
+## POST /v1/refine/jobs
+- Body: `Content-Type: audio/wav`, 16 kHz mono 16-bit PCM WAV: the L+R mixdown of one window.
+- Limits: audio at most 1,230 s (a 20-minute window plus slack), body at most 40 MiB; otherwise
+  `413 too_long` / `413 too_large`. Format errors `415 unsupported_audio`.
+- Query (optional): `language=<iso code>`.
+- Per key at most 2 jobs not yet fetched (queued, running, or done); beyond that `429 rate_limited`
+  with `Retry-After`. The refine audio counts toward the key's daily audio cap.
+- `202 {"job":"<opaque id>","status":"queued"}` with `Retry-After` (seconds until a poll makes sense).
+- Model unavailable (the server down, out of memory, model missing): `503 {"error":"upstream_unavailable"}`.
+
+## GET /v1/refine/jobs/{id}
+Only the key that created the job may read it; any other key, an unknown or an expired id gets
+`404 {"error":"not_found"}`.
+- `200 {"status":"queued","position":2}` or `{"status":"running"}`, with `Retry-After`.
+- `200 {"status":"done", "model":"nemotron-3.5-transcribe-30b-a4b-nvfp4", "text":"…",
+  "words":[{"start":0.48,"end":0.71,"text":"Hello","speaker":"0"}],
+  "skipped":[{"start":600.0,"end":900.0,"reason":"loop"}]}`
+  — `start`/`end` in seconds from the start of the uploaded window; `speaker` is Nemotron's
+  window-local speaker id (a string; same string = same voice within this window only). `words` is
+  empty for silence.
+- `200 {"status":"failed","error":"model_error"|"timeout"|"upstream_unavailable"}`.
+
+## Lifetime and privacy
+A job's audio lives only in memory/temp until the model has read it, and is deleted then; the result
+lives only in memory and is deleted on the first `done`/`failed` fetch plus 10 minutes, or 1 hour after
+it finished, whichever is first. A restart of the gateway or of the transcription server loses queued jobs (they come back as 404:
+the client then keeps the Parakeet transcript). Nothing is written to the gateway's disk.
+
+## Client rules (app side)
+- Windows of 20 minutes (ora's `windowSeconds`), sent one at a time; poll honouring Retry-After.
+- Any failure, 404 or timeout (no finished window within 30 minutes) keeps the live Parakeet transcript,
+  as in ora; partial refinement is not mixed with Parakeet in v1.1.
+- The HUD shows refine progress (window n of m) and the meeting is usable (files saved) before it ends.
+
+## v1.1 amendments (2026-12-15, from the app side)
+- **Cancel:** `DELETE /v1/refine/jobs/{id}` (same owner rule, 404 otherwise) → `204`. Cancels a queued job,
+  abandons a running one (its result is discarded) and frees the key's job slot at once. The app calls it
+  when it gives up (timeout, quit).
+- **Speaker ids across pieces:** when the server re-runs a window as 5-minute pieces, `speaker` ids must be
+  unique per piece (e.g. `"p2/0"`); equal strings within one job's result always mean one voice.
+- **Timeout:** the client's 30-minute limit per window counts from the first poll that reports `running`,
+  not from the upload (queue time is not counted); queue position is reported while queued.
+- **Upload:** the gateway must accept a slow upload of a 40 MiB body (allow at least 15 minutes in total,
+  with the 20-second stall limit still applied between reads).
+- Poll `Retry-After` is in 1…60 s; when missing the client uses 5 s.
+
+## v1.1 notes from the server side (2026-12-15)
+- Speaker ids: `"0"`, `"1"` when the window ran whole; `"p<piece>/<id>"` (e.g. `"p2/0"`) when it was re-run in 5-minute pieces.
+- WAV is checked strictly for v1 and v1.1: a data chunk not exactly as long as its header says, or ending in half a sample, is `415 unsupported_audio`.
+- Cancel and poll routes share a limit of 60 requests a minute per key (`429` with `Retry-After`).
+- `411 length_required` and `408 timeout` apply to refine uploads as to v1.
+- A cancelled or timed-out running job still finishes on the transcription server (it can't be interrupted); the next job waits for it.
