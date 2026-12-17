@@ -19,6 +19,8 @@ final class AppModel {
     let vocab = VocabStore()
     let gateway = GatewaySettings()
     @ObservationIgnored let client = GatewayClient()
+    /// The shared project list the start prompt completes from.
+    @ObservationIgnored let projects = ProjectStore()
     /// `@ObservationIgnored` keeps the @Observable macro from rewriting the
     /// accessor, which is incompatible with `lazy`.
     @ObservationIgnored

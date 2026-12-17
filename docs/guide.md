@@ -6,7 +6,7 @@ What muesli does during and after a meeting, and where its files go. To install 
 ## How it works
 
 1. You choose **Start Meeting Recording** in the menu-bar menu and can type a short context line, which
-   becomes the transcript's title.
+   becomes the transcript's title, and a project (see "Starting a meeting" below).
 2. muesli records your microphone and the system audio (the other participants) as two separate channels.
 3. Each channel is cut into speech chunks of 3 to 30 seconds. The chunks are sent to the muesli gateway,
    which returns the text. Nothing is transcribed on your Mac.
@@ -36,6 +36,26 @@ telling the other participants is up to you.
    transcriber gets wrong.
 
 The key is stored in the macOS Keychain. The gateway URL must start with `https://`.
+
+## Starting a meeting
+
+**Start Meeting Recording** opens a small panel with two fields, both optional:
+
+- **Context**: a short line such as "Interview with Alex". It becomes the transcript's title and part
+  of the meeting folder's name.
+- **Project**: which project the meeting belongs to. The field completes from a list that everyone on
+  your gateway shares: type the first letters and the rest appears selected, or press ↓ and ↑ to step
+  through the projects. If you type a name that is not in the list yet, the meeting gets it and it is
+  added to the list, so the next person is offered it too. Capitals do not matter: `Alpha` and `alpha`
+  are the same project. The field starts empty every time.
+
+Tab moves between the two fields, Return starts the recording from either of them, and Esc or a click
+elsewhere cancels. The list is fetched when the panel opens; without a connection you get the list as
+muesli last saw it, and a new name is sent later. The recording never waits for the list.
+
+The project is written into the transcript's header as `- Project: <name>`; with the field left empty
+there is no such line. Whoever runs your gateway can remove or rename projects in the list
+(`gateway/README.md`, "Projects").
 
 ## Permissions
 
@@ -70,6 +90,7 @@ The transcript looks like this:
 ```markdown
 # Interview with Alex
 - Started: 2026-12-15 10:00
+- Project: alpha
 - Duration: 42m
 - Model: nemotron-3.5-transcribe-30b-a4b-nvfp4 · sortformer-4spk-v2.1
 

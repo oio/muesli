@@ -177,6 +177,7 @@ Storage:
 | Nemotron refinement | UserDefaults `meetingRefineWithNemotron` (default on) |
 | Screenshot hotkey | UserDefaults `screenshotShortcut` (JSON: key code + Carbon modifiers; default ⇧⌘7) |
 | Vocabulary rules | UserDefaults `vocabRules` (JSON) |
+| Project list | UserDefaults `projectList` (the gateway's last list) and `projectPending` (names not yet accepted) |
 
 Rules for the API key:
 
@@ -201,7 +202,7 @@ a network in clear. `GatewayConfig` is nil when the URL is unusable or the key i
 
 ## Gateway client
 
-The contract is `docs/gateway-api.md` (v1 for live transcription, v1.1 for the refine jobs). The gateway service itself lives in `gateway/`. The gateway
+The contract is `docs/gateway-api.md` (v1 for live transcription, v1.1 for the refine jobs, v1.2 for the shared project list). The gateway service itself lives in `gateway/`. The gateway
 checks the personal API key and forwards the audio to a transcription server; the app only
 ever talks to the gateway. Never put a key in the repo, and no host name other than the public default
 `https://muesli.oio.party`. How oio's gateway is deployed is in the operator's notes, outside this
@@ -215,6 +216,9 @@ repository; nothing here should name its machines, ports or accounts.
   the `model` name). Sentence times are seconds from the start of the uploaded chunk. A body with text
   but no sentences becomes one sentence spanning the chunk; silence is an empty list.
 - `GatewayClient.health(config:)` does `GET /v1/health` with a 15 s timeout and is never retried.
+- `GatewayClient.projects(config:)` / `addProject(name:config:)` do `GET`/`POST /v1/projects` (5 s
+  timeout). `ProjectStore` (`ProjectList.swift`) keeps the cached list and the pending names; the
+  name rules in `ProjectNames` match the gateway's.
 - The `URLSession` is ephemeral with no cache, no cookies and no credential storage.
 - `session` and `sleep` are injectable so tests run against the stub without waiting out real backoff.
 - `createRefineJob(wav:language:config:)` does `POST /v1/refine/jobs` (accepts 202) and returns the job
@@ -289,6 +293,10 @@ Start:
 - "Start Meeting Recording" first shows `MeetingStartPrompt` for an optional context line ("Interview
   with Alex"). The context becomes the transcript's title, already in the stub file, so a crashed
   meeting's file is titled usefully too. Without context the title is `Meeting yyyy-MM-dd HH:mm`.
+- The prompt's second field is an optional **project** with inline completion from the shared list
+  (Tab between fields, ↓/↑ step through matches, Return starts from either). A new name is cached
+  at once and POSTed in the background; the start never waits for the network. The transcript
+  header gets `- Project: <name>`. The prompt has no unit test: check it on screen after changes.
 - Start refuses without a configured gateway.
 - The speaker model never blocks a recording. If it is loaded, the worker is reset and used. If not,
   this meeting is labelled You/Them. A model that finishes loading mid-meeting is not fed from the

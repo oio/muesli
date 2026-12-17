@@ -18,6 +18,7 @@ Python standard library only (3.11+).
 | `muesli_gateway/refine.py` | refine jobs: the queue, the one worker, the results, the client of the refine service |
 | `muesli_gateway/limits.py` | per-key rate limit, daily audio cap, requests in work; wrong keys per client address |
 | `muesli_gateway/upstream.py` | client of the stt-server; maps failures to 502 / 503 |
+| `muesli_gateway/projects.py` | the shared project list: a text file read on change and appended to |
 | `muesli_gateway/releases.py` | the names of the release files (`appcast.xml`, `muesli-<version>.dmg`) and how one is opened |
 | `muesli_gateway/mirror.py` | the release mirror: latest GitHub release → the folder the gateway serves |
 | `bin/` | launchers for the service, `muesli-keys` and `muesli-release-mirror` |
@@ -46,6 +47,29 @@ muesli-keys list            # id, name, created, active or revoked
 
 The store is `~/.secrets/muesli-keys.json` (chmod 600). One active key per name. A store that is
 missing, not valid, or readable by others lets nobody in.
+
+## Projects (API v1.2)
+
+`MUESLI_PROJECTS_FILE` is the path of the shared project list that the app offers when a meeting
+starts (`GET` and `POST /v1/projects`, contract in `docs/gateway-api.md`). Unset or empty, both
+routes answer 404. It is a plain UTF-8 text file, one project per line; blank lines and lines that
+start with `#` are ignored:
+
+```
+# trimmed by hand, 2026
+alpha
+beta
+```
+
+Edit it by hand at any time, with any editor: the gateway reads it again when its modification time,
+size or identity changes, with no restart. Removing a line removes the project for everyone (a
+person's app drops it the next time its start prompt opens). Reload the file in your editor before
+saving: names added while it was open are lost when an old copy is saved over it. The gateway itself only appends: a new
+name goes on a line of its own at the end, and nothing that is in the file is rewritten. A missing
+file is an empty list; the first add creates it with mode 600, and its folder (mode 700) if needed.
+Only the first 256 KiB are read; an add to a file larger than that is refused (`503`) until it is trimmed.
+At most 500 names (`projects_max`), 60 characters each, no control or invisible format characters (a line that has one is skipped), compared without regard to case; per key 30
+requests at once, then 60 a minute (`projects_burst`, `projects_per_minute`). Names are never logged.
 
 ## Limits (defaults; `MUESLI_<NAME>` overrides)
 
@@ -221,13 +245,13 @@ cache is purged or the day is over.
 ## Logs
 
 One JSON object per line on stdout (send it to a file, `gateway.log`, when deployed).
-Never audio, transcript text, a key, a job id, a path or a query. These are all the lines there are
+Never audio, transcript text, a project name, a key, a job id, a path or a query. These are all the lines there are
 (`tests.test_refine.PrivacyTest` holds the request and job lines to this list):
 
 | Line | Fields |
 |---|---|
 | start (once) | `ts`, `event: "start"`, `port`, `upstream`, `refine` (the two loopback tunnel URLs), `rate_per_minute`, `rate_burst`, `daily_audio`, `concurrency`, `refine_key_jobs` |
-| request (one per request) | `ts`, `status` (499: the client went away), `ms`, `key` (key id, `-` when none was accepted), `route` (`transcribe`, `health`, `refine_submit`, `refine_get`, `refine_cancel`, `appcast`, `download`, `download_latest`, `other`), `bytes`, `audio_s`, and on 502/503 `why` (the kind of failure, such as `HTTP 500`, `timed out`, `no connection: ConnectionRefusedError`; never the upstream's words). On the download routes also `sent` (bytes of the file sent), and `why: "timeout"` when a download was cut at `download_timeout` |
+| request (one per request) | `ts`, `status` (499: the client went away), `ms`, `key` (key id, `-` when none was accepted), `route` (`transcribe`, `health`, `refine_submit`, `refine_get`, `refine_cancel`, `projects_list`, `projects_add`, `appcast`, `download`, `download_latest`, `other`), `bytes`, `audio_s`, and on 502/503 `why` (the kind of failure, such as `HTTP 500`, `timed out`, `no connection: ConnectionRefusedError`; never the upstream's words; on a 503 of the project routes the class name of the file error). On the download routes also `sent` (bytes of the file sent), and `why: "timeout"` when a download was cut at `download_timeout` |
 | refine job (one per job that ran) | `ts`, `event: "refine_job"`, `key`, `result` (`done`, `failed`, `cancelled`), `error` (`""`, `model_error`, `timeout`, `upstream_unavailable`), `why` (as above), `audio_s`, `ms` |
 | key store problem | `ts`, `event: "key_store_error"`, `why` |
 | address blocked (once per block) | `ts`, `event: "blocked"`, `client` (12 hex digits of a hash of the address, salted anew at each start), `seconds` |
@@ -254,6 +278,7 @@ python3 -B -m unittest tests.test_failures
 python3 -B -m unittest tests.test_upstream
 python3 -B -m unittest tests.test_server
 python3 -B -m unittest tests.test_refine
+python3 -B -m unittest tests.test_projects
 python3 -B -m unittest tests.test_downloads
 python3 -B -m unittest tests.test_mirror
 python3 -B -m unittest tests.test_appcast_script

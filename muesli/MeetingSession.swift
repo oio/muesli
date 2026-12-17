@@ -123,6 +123,8 @@ final class MeetingSession {
     /// User-typed pre-meeting context ("Interview with Alex"): the
     /// transcript's title.
     private var meetingContext: String?
+    /// The project chosen in the start prompt, for the transcript's header.
+    private var meetingProject: String?
 
     init(
         client: GatewayClient,
@@ -156,10 +158,11 @@ final class MeetingSession {
     /// sending if a 401 had halted it.
     func gatewaySettingsChanged() { transcriber.gatewaySettingsChanged() }
 
-    func start(context: String? = nil) async {
+    func start(context: String? = nil, project: String? = nil) async {
         guard state == .idle, !isStarting else { return }
         let trimmedContext = context?.trimmingCharacters(in: .whitespacesAndNewlines)
         meetingContext = (trimmedContext?.isEmpty == false) ? trimmedContext : nil
+        meetingProject = project
         guard gateway.isConfigured else {
             HUD.shared.show(GatewayError.notConfigured.userMessage, delay: 3)
             return
@@ -207,7 +210,8 @@ final class MeetingSession {
         let now = Date()
         do {
             transcript = try MeetingTranscriptWriter(folder: folder, date: now,
-                                                     contextTitle: meetingContext)
+                                                     contextTitle: meetingContext,
+                                                     project: meetingProject)
         } catch {
             if micLive { mic.stopInBackground() }
             tap.stop()

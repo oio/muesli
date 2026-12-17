@@ -4,7 +4,9 @@ It listens on 127.0.0.1 only (there is no setting for the address), checks a
 personal API key, applies the limits, sends the audio to the stt-server
 through the ssh tunnel and returns the transcript. After a meeting it also
 takes refine jobs (v1.1, refine.py): windows of the recording that the
-refine service transcribes again with Nemotron. Nothing is written to disk.
+refine service transcribes again with Nemotron. Nothing of a meeting is
+written to disk. The one file it writes is the shared project list
+(projects.py): names that the app offers when a meeting starts.
 It also hands out the app itself, without a key and read-only: the Sparkle
 feed and the DMGs that the release mirror (mirror.py) put in one folder.
 The log has one JSON line per request: key id, bytes, audio seconds, status,
@@ -22,12 +24,13 @@ import threading
 import time
 import urllib.parse
 
-from . import keys, limits, refine, releases, upstream, wav
+from . import keys, limits, projects, refine, releases, upstream, wav
 
 MIB = 1024 * 1024
 LANGUAGE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 WAV_TYPES = ("audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave")
 JOBS_PATH = "/v1/refine/jobs"
+PROJECTS_PATH = "/v1/projects"
 JOB_ID = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 APPCAST_PATH = "/appcast.xml"
 DOWNLOAD_PATH = "/download/"
@@ -87,6 +90,12 @@ class Config:
         "download_timeout": 3600.0,      # seconds one download may take in all
         "appcast_max_age": 300,          # Cache-Control of the feed and of /download/latest
         "dmg_max_age": 86400,            # Cache-Control of a versioned DMG
+        # The shared project list (contract v1.2): a text file the operator edits by hand.
+        "projects_file": "",             # empty: /v1/projects answers 404
+        "projects_max": 500,             # names; then 409 too_many_projects
+        "projects_max_body": 1024,       # bytes of a POST body; then 413 too_large
+        "projects_per_minute": 60.0,     # per key, both methods
+        "projects_burst": 30,
     }
 
     def __init__(self, environ=None, **overrides):
@@ -96,6 +105,7 @@ class Config:
             setattr(self, name, type(default)(value))
         self.keys_file = os.path.expanduser(self.keys_file)
         self.release_dir = os.path.expanduser(self.release_dir)
+        self.projects_file = os.path.expanduser(self.projects_file)
 
 
 def log(**fields):
@@ -147,6 +157,10 @@ class Gateway:
             # Refine audio counts toward the key's daily cap, like live audio: once it is done.
             on_done=self.daily.add)
         self.downloads = threading.BoundedSemaphore(config.download_concurrency)
+        self.projects = (projects.Projects(config.projects_file, config.projects_max)
+                         if config.projects_file else None)
+        self.projects_rate = limits.RateLimiter(config.projects_per_minute,
+                                                config.projects_burst, clock)
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -275,6 +289,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
                   JOBS_PATH: ("POST", "refine_submit", self.refine_submit)}
         if path in routes:
             allowed, name, action = routes[path]
+        elif path == PROJECTS_PATH and self.gateway.projects is not None:
+            if method == "POST":
+                allowed, name, action = "POST", "projects_add", self.projects_add
+            else:
+                allowed, name, action = "GET", "projects_list", self.projects_list
         elif path.startswith(JOBS_PATH + "/"):
             job_id = path[len(JOBS_PATH) + 1:]
             if "/" in job_id:
@@ -287,8 +306,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise Reply(404, "not_found")
         self.record["route"] = name
         if method != allowed:
-            raise Reply(405, "method_not_allowed",
-                        Allow="GET, DELETE" if name == "refine_get" else allowed)
+            several = {"refine_get": "GET, DELETE", "projects_list": "GET, POST"}
+            raise Reply(405, "method_not_allowed", Allow=several.get(name, allowed))
         scheme, _, presented = self.headers.get("Authorization", "").partition(" ")
         presented = presented.strip() if scheme.lower() == "bearer" else ""
         key_id = self.gateway.keys.verify(presented)
@@ -495,6 +514,54 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if not (JOB_ID.match(job_id) and gateway.jobs.cancel(key_id, job_id)):
             raise Reply(404, "not_found")
         return 204, None, {}
+
+    def projects_list(self, key_id):
+        """GET /v1/projects: the shared list, in the file's order."""
+        gateway = self.gateway
+        wait = gateway.projects_rate.take(key_id)
+        if wait:
+            raise Reply(429, "rate_limited", Retry_After=wait)
+        try:
+            return 200, {"projects": gateway.projects.list()}, {}
+        except OSError as e:
+            raise self.projects_unavailable(e)
+
+    def projects_add(self, key_id):
+        """POST /v1/projects {"name": "..."}: 201 when a line was added, 200 when the
+        name was there already; both with the list."""
+        gateway, config = self.gateway, self.gateway.config
+        if self.headers.get("Transfer-Encoding"):
+            raise Reply(411, "length_required")
+        length = self.declared_length()
+        if length is None:
+            raise Reply(411, "length_required")
+        if length > config.projects_max_body:
+            raise Reply(413, "too_large")
+        wait = gateway.projects_rate.take(key_id)
+        if wait:
+            raise Reply(429, "rate_limited", Retry_After=wait)
+        body = self.read_body(length, config.socket_timeout)
+        self.record["bytes"] = len(body)
+        try:
+            asked = json.loads(body.decode("utf-8"))
+        except ValueError:
+            raise Reply(400, "bad_request")
+        if not isinstance(asked, dict):
+            raise Reply(400, "bad_request")
+        try:
+            names, added = gateway.projects.add(asked.get("name"))
+        except projects.InvalidName:
+            raise Reply(400, "invalid_name")
+        except projects.TooMany:
+            raise Reply(409, "too_many_projects")
+        except OSError as e:
+            raise self.projects_unavailable(e)
+        return (201 if added else 200), {"projects": names}, {}
+
+    def projects_unavailable(self, error):
+        # The kind of failure only: the message of an OSError holds the path.
+        self.record["why"] = type(error).__name__
+        return Reply(503, "projects_unavailable", Retry_After=30)
 
     def read_body(self, length, timeout):
         if getattr(self, "waiting_for_continue", False):

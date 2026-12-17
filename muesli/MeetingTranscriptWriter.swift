@@ -7,7 +7,8 @@
 //  appended (merging consecutive same-speaker segments within a 3 s gap by
 //  rewriting the open tail paragraph), and finalize atomically rewrites the
 //  whole file (temp + rename) with duration, model line and time-sorted
-//  entries.
+//  entries. A meeting that was given a project has a `- Project:` line under
+//  `- Started:`, in the stub and in the final file.
 //
 //  The transcript is a timeline of entries on the meeting clock. Speech is
 //  one kind; a chunk the gateway could not transcribe is another (a marker
@@ -53,6 +54,8 @@ nonisolated final class MeetingTranscriptWriter {
 
     private let mergeGap = 3.0
     private let startedLine: String
+    /// The meeting's project (start prompt), nil when none was given.
+    let project: String?
     private let placeholderTitle: String
     private var handle: FileHandle
     /// Byte offset where the currently-open paragraph begins (for tail rewrite).
@@ -68,8 +71,10 @@ nonisolated final class MeetingTranscriptWriter {
     /// `contextTitle` is the user's pre-meeting context line ("Interview with
     /// Alex"); it becomes the placeholder title and the folder's name, so
     /// even a crashed meeting is titled usefully. `folder` is the meetings
-    /// folder; the meeting gets its own folder inside it.
-    init(folder: URL, date: Date, contextTitle: String? = nil) throws {
+    /// folder; the meeting gets its own folder inside it. `project` goes
+    /// into the header as a `- Project:` line (none when nil or blank); the
+    /// folder's name does not change with it.
+    init(folder: URL, date: Date, contextTitle: String? = nil, project: String? = nil) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH.mm"
@@ -85,8 +90,12 @@ nonisolated final class MeetingTranscriptWriter {
         placeholderTitle = trimmedContext.flatMap { $0.isEmpty ? nil : $0 }
             ?? "Meeting \(tf.string(from: date))"
         startedLine = "- Started: \(tf.string(from: date))"
+        // One line whatever was passed in: a line break would end the header.
+        let cleanProject = ProjectNames.clean(project ?? "")
+        self.project = cleanProject.isEmpty ? nil : cleanProject
 
-        let stub = "# \(placeholderTitle)\n\(startedLine)\n\n## Transcript\n\n"
+        let projectHeader = cleanProject.isEmpty ? "" : "- Project: \(cleanProject)\n"
+        let stub = "# \(placeholderTitle)\n\(startedLine)\n\(projectHeader)\n## Transcript\n\n"
         try stub.data(using: .utf8)!.write(to: url, options: .atomic)
         handle = try FileHandle(forWritingTo: url)
         openParagraphOffset = try handle.seekToEnd()
@@ -221,9 +230,15 @@ nonisolated final class MeetingTranscriptWriter {
         return fileURL
     }
 
+    /// `- Project: <name>` and its line break, or nothing.
+    private var projectLine: String {
+        project.map { "- Project: \($0)\n" } ?? ""
+    }
+
     private func rendered(duration: TimeInterval, modelLine: String) -> String {
         var md = "# \(placeholderTitle)\n"
         md += "\(startedLine)\n"
+        md += projectLine
         md += "- Duration: \(Self.durationText(duration))\n"
         md += "- Model: \(modelLine)\n\n"
         md += "## Transcript\n\n"

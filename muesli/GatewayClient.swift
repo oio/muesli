@@ -12,6 +12,9 @@
 //  `createRefineJob`, `refineJob` and `cancelRefineJob` are single requests; the waiting,
 //  polling and retrying around them is NemotronRefiner's.
 //
+//  v1.2 adds the shared project list: `projects` and `addProject`, single
+//  short requests; ProjectStore decides when to send them.
+//
 
 import Foundation
 
@@ -301,6 +304,41 @@ nonisolated final class GatewayClient: Sendable {
         request.timeoutInterval = 5
         request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
         _ = try await exchange(request, body: nil, session: session, accepting: [200, 204])
+    }
+
+    // MARK: - Projects (v1.2)
+
+    /// GET /v1/projects: the shared list. One short try: the start prompt
+    /// shows what it has and does not wait for this.
+    func projects(config: GatewayConfig) async throws -> [String] {
+        var request = URLRequest(url: config.baseURL.appending(path: "v1/projects"))
+        request.httpMethod = "GET"
+        request.timeoutInterval = 5
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        return try Self.decodeProjects(try await send(request, body: nil))
+    }
+
+    /// POST /v1/projects: add a name to the shared list (201), or learn that
+    /// it is there already (200). Returns the list. One try. A name the
+    /// gateway refuses is `.http(status: 400)`, a full list `.http(status: 409)`.
+    func addProject(name: String, config: GatewayConfig) async throws -> [String] {
+        var request = URLRequest(url: config.baseURL.appending(path: "v1/projects"))
+        request.httpMethod = "POST"
+        request.timeoutInterval = 10
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        let body = try JSONEncoder().encode(["name": name])
+        let (data, _) = try await exchange(request, body: body, session: session,
+                                           accepting: [200, 201])
+        return try Self.decodeProjects(data)
+    }
+
+    static func decodeProjects(_ data: Data) throws -> [String] {
+        struct Body: Decodable { var projects: [String] }
+        guard let body = try? JSONDecoder().decode(Body.self, from: data) else {
+            throw GatewayError.badResponse
+        }
+        return body.projects
     }
 
     static func decodeRefineJob(_ data: Data) throws -> RefineJobState {

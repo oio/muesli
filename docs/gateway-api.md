@@ -119,3 +119,45 @@ the client then keeps the Parakeet transcript). Nothing is written to the gatewa
 - Cancel and poll routes share a limit of 60 requests a minute per key (`429` with `Retry-After`).
 - `411 length_required` and `408 timeout` apply to refine uploads as to v1.
 - A cancelled or timed-out running job still finishes on the transcription server (it can't be interrupted); the next job waits for it.
+
+---
+
+# v1.2: the shared project list
+
+When a meeting starts, the app asks for a title and, optionally, a **project**. The projects come from
+one list that everyone with a key shares: the app offers its names as completions, and a name that is
+not in it yet is added for everyone. The list is a plain text file on the gateway that the operator
+edits by hand (to remove or rename a project): one name per line, blank lines and lines starting with
+`#` ignored. The gateway only appends to it. Both routes need a key, like every `/v1/` route. A
+gateway that has no projects file configured answers `404 {"error":"not_found"}` on both, and the app
+then works from the names it has used itself.
+
+Names are compared without regard to case: `Alpha` and `alpha` are one project, and the spelling that
+came first in the file is the one that is listed.
+
+## GET /v1/projects
+`200 {"projects":["alpha","beta"]}`, in the file's order, each project once. An edit of the file
+shows on the next request. An empty or missing file is `{"projects":[]}`.
+
+## POST /v1/projects
+- Body: JSON `{"name":"gamma"}`, at most 1 KiB (`413 {"error":"too_large"}`; `411 length_required`
+  without a `Content-Length`). Not JSON, or not an object: `400 {"error":"bad_request"}`.
+- The name is trimmed, runs of whitespace inside it become one space, and it is put in Unicode NFC.
+  `400 {"error":"invalid_name"}` when it is missing or not a string, empty, longer than 60 characters,
+  has a control character (a line break included) or an invisible format character (zero-width
+  characters, direction overrides, a byte order mark: Unicode category `Cf`), or starts with `#`.
+- Already in the list (in any case): `200 {"projects":[…]}`, and the file is not touched.
+- New: one line is appended, `201 {"projects":[…]}` with the new name last.
+- The list is full (500 names): `409 {"error":"too_many_projects"}`.
+
+## Both
+- Rate limit per key (60 a minute): `429 {"error":"rate_limited"}` with `Retry-After`.
+- The file cannot be read or written: `503 {"error":"projects_unavailable"}` with `Retry-After`.
+- The names are never logged (they can be the names of clients); the log has the route and the status.
+
+## Client rules (app side)
+- Fetch the list when the start prompt opens, with a short timeout; show the last list it got at once
+  and replace it when the answer arrives. Offline: the last list.
+- A project that is not in the list is shown locally at once and `POST`ed in the background; a `POST`
+  that fails is tried again the next time the prompt opens. `400` and `409` are final and not retried.
+- The recording never waits for either request.

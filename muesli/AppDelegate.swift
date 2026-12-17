@@ -108,9 +108,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             openSettings()
         } else {
             // Ask for optional context first ("Interview with Alex") — it
-            // titles the transcript.
-            MeetingStartPrompt.shared.show { context in
-                Task { await meeting.start(context: context) }
+            // titles the transcript — and an optional project from the
+            // shared list. The list is refreshed in the background; neither
+            // that nor adding a new name holds the recording up.
+            let model = model!
+            model.projects.refresh(client: model.client, config: model.gateway.config)
+            MeetingStartPrompt.shared.show(projects: { model.projects.suggestions }) { context, typed in
+                let project = model.projects.use(typed, client: model.client,
+                                                 config: model.gateway.config)
+                Task { await meeting.start(context: context, project: project) }
             }
         }
     }
