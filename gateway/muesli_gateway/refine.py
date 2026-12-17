@@ -96,6 +96,12 @@ class Job:
 class Jobs:
     """The queue, the one worker and the results."""
 
+    event = "refine_job"    # the name of a finished job's log line
+    worker_name = "refine"
+    # True: a job cancelled while it runs keeps its key's place until the service has
+    # answered. Refine jobs free the place at once (contract v1.1); recap jobs hold it.
+    hold_cancelled = False
+
     def __init__(self, service, model_name, key_jobs=2, result_ttl=3600.0, fetched_ttl=600.0,
                  busy_wait=5.0, sweep_every=5.0, clock=time.monotonic, log=lambda **fields: None,
                  on_done=lambda key, seconds: None):
@@ -106,11 +112,12 @@ class Jobs:
         self._lock = threading.Condition()
         self._jobs = {}                      # id -> Job
         self._queue = collections.deque()    # ids waiting, oldest first
+        self._held = collections.Counter()   # key -> cancelled jobs that still run
         self._closed = False
-        self._worker = threading.Thread(target=self._work, daemon=True, name="refine")
+        self._worker = threading.Thread(target=self._work, daemon=True, name=self.worker_name)
         self._worker.start()
         # Expiry must not wait for the worker (busy for minutes in a model run) or for a request.
-        self._sweeper = threading.Thread(target=self._sweep_loop, daemon=True, name="refine-sweep")
+        self._sweeper = threading.Thread(target=self._sweep_loop, daemon=True, name=self.worker_name + "-sweep")
         self._sweeper.start()
 
     def close(self):
@@ -127,8 +134,8 @@ class Jobs:
             return self._room(key)
 
     def _room(self, key):
-        return sum(1 for job in self._jobs.values()
-                   if job.key == key and job.fetched_at is None) < self.key_jobs
+        return self._held[key] + sum(1 for job in self._jobs.values()
+                                     if job.key == key and job.fetched_at is None) < self.key_jobs
 
     def submit(self, key, samples, language, duration):
         """Return the new job's id, or None when the key has no room."""
@@ -177,6 +184,8 @@ class Jobs:
                 return False
             del self._jobs[job_id]
             job.samples = None
+            if self.hold_cancelled and job.status == "running":
+                self._held[key] += 1
             if job_id in self._queue:
                 self._queue.remove(job_id)
                 self._lock.notify_all()  # a worker waiting for the transcription server on this job lets go
@@ -253,12 +262,20 @@ class Jobs:
                 self._finish(job, status, answer)
             else:  # cancelled while it ran: the result is discarded
                 status, answer = "cancelled", {}
+                if self._held[job.key] > 0:
+                    self._held[job.key] -= 1
+                if not self._held[job.key]:
+                    del self._held[job.key]
         if status == "done":
             self.on_done(job.key, job.duration)
-        self.log(event="refine_job", key=job.key, result=status,
-                 error=answer.get("error", ""), why=why, audio_s=round(job.duration, 2),
+        self.log(event=self.event, key=job.key, result=status,
+                 error=answer.get("error", ""), why=why, **self._measures(job),
                  ms=round((time.monotonic() - started) * 1000))
         return True
+
+    def _measures(self, job):
+        """The sizes that go into the job's log line (numbers only)."""
+        return {"audio_s": round(job.duration, 2)}
 
     def _wait_for_service(self, job_id):
         """The service takes one job at a time. If it is still on a job this gateway

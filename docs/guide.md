@@ -15,6 +15,8 @@ What muesli does during and after a meeting, and where its files go. To install 
 5. After the meeting is saved, the recording is transcribed once more with a slower, more accurate model
    (NVIDIA Nemotron 3.5 Transcribe, on the oio server, through the same gateway). When that finishes,
    a few minutes later, it replaces the live transcript. See "Refined transcript" below.
+6. Last, a language model on the oio server reads the finished transcript and writes a **recap**, which
+   muesli puts at the top of the transcript. See "Recap" below.
 
 Your own speech is labelled `You`. Remote speech is labelled `Speaker 1`, `Speaker 2`… by a small
 speaker-recognition model that runs on your Mac (236 MB, downloaded in the background at first launch).
@@ -22,7 +24,7 @@ If that model is not ready when a meeting starts, or only one remote speaker is 
 labelled `Them`.
 
 Transcripts and audio stay only on your Mac. There is no shared store. The gateway receives the audio
-chunks and stores neither audio nor text. The app shows no recording or consent notice to anyone;
+chunks and, for the recap, the text of the transcript; it stores neither audio nor text. The app shows no recording or consent notice to anyone;
 telling the other participants is up to you.
 
 ## Setup
@@ -94,6 +96,24 @@ The transcript looks like this:
 - Duration: 42m
 - Model: nemotron-3.5-transcribe-30b-a4b-nvfp4 · sortformer-4spk-v2.1
 
+## Recap
+
+Alex walked through the onboarding work so far and the two of you agreed on the launch date.
+
+### Topics
+
+**Launch date**
+- The launch moves to 12 January, after the QA round
+
+### Decisions
+
+- Launch on 12 January
+
+### Action items
+
+**You**
+- [ ] Send Alex the QA checklist
+
 ## Transcript
 
 [00:00:04] You: Thanks for making the time.
@@ -126,6 +146,28 @@ speakers. The model runs on the oio server; nothing is downloaded to your Mac.
   it as `transcript (refined).md`.
 - Turn it off in Settings → Meetings → **Refine transcript with Nemotron after the meeting**.
 
+## Recap
+
+The transcript starts with a recap, so you do not have to read an hour of text to know what happened:
+a summary of a few sentences, then the topics with their main points, the decisions, the open questions
+and the action items by owner (as checkboxes). A section with nothing in it is left out. It is written
+in the language of the meeting. People are named as the transcript labels them (`You`, `Speaker 1`…),
+or by name when the conversation makes it clear. There are no statistics about who talked how much.
+
+- The recap is written by a language model on the oio server, from the text of the transcript, which
+  muesli sends through the gateway. Nothing of it is stored there. Like any such model it can get
+  things wrong: the transcript below it is the record.
+- It is made when the transcript is final: after the refinement, or right after the meeting if the
+  refinement is off or failed. It usually appears a few minutes later; longer when the server is busy.
+  The floating panel says `recap added ✓`. You can start the next meeting meanwhile.
+- It is added to `transcript.md` as a `## Recap` section above `## Transcript`. If you have edited the
+  transcript in the meantime, your changes stay.
+- If it fails for any reason (server down, no network), the transcript simply has no recap. If you quit
+  muesli before it arrives, the same. Meetings with almost nothing said get none.
+- A very long meeting (well over an hour of talk) is too much for the model to read whole: the recap is
+  then made from the start, the middle and the end of the meeting, and says so in its last line.
+- Turn it off in Settings → Meetings → **Add a recap at the top of the transcript**.
+
 ## Screenshots
 
 During a meeting, press **⇧⌘7** (or **Take Screenshot** in the menu bar menu) to save a screenshot of the
@@ -144,13 +186,13 @@ crash leaves both usable. The `.wav` is replaced by the `.m4a` (or removed) when
 
 muesli updates itself, without asking. It looks for a newer version every 6 hours (not while a meeting
 is being recorded), downloads it in the background and installs it when muesli is idle: no meeting
-starting, recording or being finalized, no refinement running, and nobody typing in Settings or in the
+starting, recording or being finalized, no refinement or recap running, and nobody typing in Settings or in the
 meeting-name prompt. Then it restarts by itself and shows **muesli has been updated!** with the new
 version. A recording is never interrupted for an update.
 
 **Check for Updates…** in the menu looks right away. While a downloaded update waits, the menu item
-reads **Restart to Update (x.y.z)**; choosing it installs the update at once, unless a meeting or a
-refinement is still running. Quitting muesli installs a downloaded update too. If an update cannot be
+reads **Restart to Update (x.y.z)**; choosing it installs the update at once, unless a meeting, a
+refinement or a recap is still running. Quitting muesli installs a downloaded update too. If an update cannot be
 installed silently (for example muesli is in a folder you cannot write to), muesli tells you and the
 menu shows **Install Update**, which opens a window that asks.
 

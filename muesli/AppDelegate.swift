@@ -130,6 +130,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         guard let model else { return nil }
         if model.meeting.isActive { return .meeting }
         if model.meeting.isRefining { return .refining }
+        if model.meeting.isRecapping { return .recapping }
         // Settings only while someone is in it: a window left open in the
         // background must not hold updates back for days.
         if settingsWindow?.isKeyWindow == true || MeetingStartPrompt.shared.isShowing { return .windowOpen }
@@ -205,7 +206,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard model != nil, model.meeting.isActive || model.meeting.isRefining else { return .terminateNow }
+        guard model != nil, model.meeting.isActive || model.meeting.isRefining || model.meeting.isRecapping
+        else { return .terminateNow }
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
         Task {
@@ -216,8 +218,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
                     try? await Task.sleep(for: .milliseconds(100))
                 }
             }
-            // A refinement in flight is given up (its job is cancelled on
-            // the gateway); the meeting's saved transcript stays.
+            // A refinement or a recap in flight is given up (its job is
+            // cancelled on the gateway); the meeting's saved transcript stays.
             await model.meeting.abandonRefinements()
             sender.reply(toApplicationShouldTerminate: true)
         }

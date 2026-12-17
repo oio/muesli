@@ -161,3 +161,116 @@ shows on the next request. An empty or missing file is `{"projects":[]}`.
 - A project that is not in the list is shown locally at once and `POST`ed in the background; a `POST`
   that fails is tried again the next time the prompt opens. `400` and `409` are final and not retried.
 - The recording never waits for either request.
+
+---
+
+# v1.3: recap jobs
+
+When a meeting's transcript is final, the app asks for a **recap** of it: a short summary, the topics,
+the decisions, the open questions and the action items. A language model that the gateway reaches on
+a loopback address (the **recap service**, an OpenAI-style chat completions endpoint) writes it, and
+the app puts it at the top of the transcript.
+
+The client sends the transcript, never a prompt. The gateway builds the prompt itself, reads the
+model's answer as notes of a fixed shape and renders them to Markdown; an answer that is not such notes
+is a failed job. What a key gets back is therefore limited to meeting-notes fields of bounded length
+(see "The recap").
+
+Jobs are asynchronous, as refine jobs are and for the same reason: the model takes minutes (and may
+wait for memory on its server before it starts). A gateway that has no recap service configured
+answers `404 {"error":"not_found"}` on all three routes, and the app then leaves the transcript as it is.
+
+## POST /v1/recap/jobs
+- Body: JSON, at most 512 KiB (`413 {"error":"too_large"}`; `411 length_required` without a
+  `Content-Length`):
+```json
+{
+  "transcript": "[00:00:04] You: Thanks for making the time.\n\n[00:00:07] Speaker 1: Happy to.",
+  "title": "Interview with Alex",
+  "project": "alpha",
+  "language": "it"
+}
+```
+  `transcript` is the speech of the meeting as Markdown or plain text, one paragraph per turn, each
+  starting with its time and speaker label. `title`, `project` and `language` are optional; `language`
+  is an ISO code for the language of the recap, and without it the recap is written in the language of
+  the transcript. Other fields are ignored: no field reaches the model as an instruction.
+- Not JSON, not an object, `transcript` missing, not a string or blank, another field that is not a
+  string, or a `language` that is not a language code: `400 {"error":"bad_request"}`.
+- Per key at most 2 jobs not yet fetched (queued, running or done), and a rate limit on new jobs (4 at
+  once, then 12 an hour); beyond either `429 {"error":"rate_limited"}` with `Retry-After`.
+- `202 {"job":"<opaque id>","status":"queued"}` with `Retry-After` (seconds until a poll makes sense).
+
+## GET /v1/recap/jobs/{id}
+Only the key that created the job may read it; any other key, an unknown or an expired id gets
+`404 {"error":"not_found"}`.
+- `200 {"status":"queued","position":2}` or `{"status":"running"}`, with `Retry-After`.
+- `200 {"status":"done","recap":"<markdown>","truncated":false}`.
+- `200 {"status":"failed","error":"model_error"|"timeout"|"upstream_unavailable"}`. `model_error`
+  covers a recap service that broke off and an answer that was not usable notes.
+
+## DELETE /v1/recap/jobs/{id}
+Same owner rule → `204`. Cancels a queued job and frees the key's place at once. A running job is
+abandoned (its result is discarded), but it cannot be interrupted on the recap service, so it goes on
+counting toward the key's 2 jobs until the model has answered or timed out. (Refine jobs differ: their
+place is free at once.)
+
+## The recap
+`recap` is Markdown without a heading of the first or second level, made to sit under a `## Recap`
+heading that the client writes:
+
+```markdown
+A summary of two to four sentences.
+
+### Topics
+
+**First topic**
+- A point
+- Another point
+
+### Decisions
+
+- A decision
+
+### Open questions
+
+- A question
+
+### Action items
+
+**Speaker 1**
+- [ ] A task
+
+**Unassigned**
+- [ ] A task nobody took
+```
+
+A section with nothing in it is left out. Every value from the model is on one line, so none can start
+a heading, and every one is bounded: the summary at most 800 characters, a topic's title 120, a point,
+decision, question or task 300, an owner 60 (a longer value is cut and ends in `…`); at most 12 topics
+and 15 entries in each list, points of a topic included. The whole recap is at most 8,000 characters:
+notes that render to more lose points, from the topic that has most, until they fit, and fail
+(`model_error`) if they still do not. The section headings are in English; what the model wrote is in the transcript's language.
+There are no statistics about the speakers.
+
+## Long transcripts
+The model is given at most 60,000 characters of transcript (about an hour of talk). Of a longer one the
+gateway keeps the start, the middle and the end (35 %, 25 % and 40 % of the room, cut on whole lines),
+marks the two gaps, and tells the model that stretches are missing. The result then has
+`"truncated": true`, so the client can say that the recap does not cover everything.
+
+## Lifetime and privacy
+The transcript lives only in memory, until the recap service has answered or the job is cancelled; the
+result lives only in memory and is deleted 10 minutes after its first `done`/`failed` fetch, or 1 hour
+after it finished, whichever is first. A restart of the gateway loses every job (they come back as
+404). Nothing is written to the gateway's disk, and the log has numbers only (bytes, characters in and
+out), never the transcript, the title, the project or the recap.
+
+## Client rules (app side)
+- Send the transcript once it will not change any more (after the refinement, or after the meeting when
+  there is none); one job per meeting. Poll honouring `Retry-After` (1…60 s; 5 s when missing).
+- The gateway gives the model 30 minutes; the client waits a little longer than that from the first
+  poll that reports `running`, and cancels (`DELETE`) a job it gives up on.
+- Any failure, 404 or timeout leaves the transcript as it is, without a recap and without a dialog.
+- The recap goes at the top of the transcript, under `## Recap` and above `## Transcript`; a transcript
+  never gets two.

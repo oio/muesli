@@ -177,6 +177,8 @@ class RunningGateway:
 
     def close(self):
         self.httpd.gateway.jobs.close()
+        if self.httpd.gateway.recaps is not None:
+            self.httpd.gateway.recaps.close()
         self.httpd.shutdown()
         self.httpd.server_close()
         server.log = self._log

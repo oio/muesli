@@ -59,9 +59,27 @@ final class MeetingSession {
         (UserDefaults.standard.object(forKey: MeetingSession.refineKey) as? Bool) ?? true {
         didSet { UserDefaults.standard.set(refineWithNemotron, forKey: Self.refineKey) }
     }
+    private static let recapKey = "meetingRecap"
+    /// Put a recap at the top of the transcript once it is settled (after
+    /// the refinement, or at once when there is none). A language model
+    /// behind the gateway writes it.
+    var recapEnabled: Bool =
+        (UserDefaults.standard.object(forKey: MeetingSession.recapKey) as? Bool) ?? true {
+        didSet { UserDefaults.standard.set(recapEnabled, forKey: Self.recapKey) }
+    }
     private let gateway: GatewaySettings
     private let vocab: VocabStore
     private let refiner: NemotronRefiner
+    private let recapper: MeetingRecapper
+    /// Recaps run one after another, each after its transcript is settled.
+    /// A chain of their own: a recap can wait a long time for the model and
+    /// must not hold the next meeting's refinement back.
+    private var recapChain: Task<Void, Never>?
+    /// Recaps waiting or running, for quit and for updates.
+    private var recapsPending = 0
+    var isRecapping: Bool { recapsPending > 0 }
+    /// Cancels the recap that is running now.
+    private var cancelRunningRecap: (() -> Void)?
     /// Refinements run one after another, after their meeting is saved and
     /// while the next one may already be recording.
     private var refineChain: Task<Void, Never>?
@@ -76,7 +94,7 @@ final class MeetingSession {
     var isRefining: Bool { refinesPending > 0 }
     /// Cancels the refinement that is running now.
     private var cancelRunningRefine: (() -> Void)?
-    /// The app is quitting: refinements still queued are dropped.
+    /// The app is quitting: refinements and recaps still queued are dropped.
     private var refinesAbandoned = false
     private let selectedInputUID: () -> String?
     private let screenCapturer: ScreenCapturing
@@ -137,6 +155,7 @@ final class MeetingSession {
         self.gateway = gateway
         self.vocab = vocab
         refiner = NemotronRefiner(client: client)
+        recapper = MeetingRecapper(client: client)
         self.selectedInputUID = selectedInputUID
         transcriber = MeetingTranscriber(
             client: client,
@@ -628,6 +647,8 @@ final class MeetingSession {
                 savedMessage: savedMessage))
         } else {
             HUD.shared.show(savedMessage, delay: stillFailed > 0 ? 5 : 1.2)
+            // No refinement: the live transcript is the final one.
+            scheduleRecap(transcript)
         }
     }
 
@@ -650,6 +671,9 @@ final class MeetingSession {
         refineChain = Task { [previous = refineChain] in
             await previous?.value
             if !self.refinesAbandoned { await self.refine(request) }
+            // Refined or not, the transcript is settled now. Queued before
+            // the count drops, so there is no idle moment between the two.
+            self.scheduleRecap(request.transcript)
             self.refinesPending -= 1
         }
     }
@@ -658,12 +682,16 @@ final class MeetingSession {
     /// told the gateway to cancel its job (a few seconds at most), so the
     /// job does not hold one of the key's slots after the app is gone. The
     /// saved Parakeet transcripts stay.
+    /// The same goes for recaps; a transcript without one stays as it is.
     func abandonRefinements() async {
-        guard isRefining else { return }
+        guard isRefining || isRecapping else { return }
         refinesAbandoned = true
         cancelRunningRefine?()
+        cancelRunningRecap?()
         refineChain?.cancel()
+        recapChain?.cancel()
         await refineChain?.value
+        await recapChain?.value
     }
 
     /// Refinement HUD lines never cover a meeting that is being recorded or
@@ -746,6 +774,46 @@ final class MeetingSession {
             let why = (error as? GatewayError)?.userMessage ?? String(describing: error)
             log.error("Nemotron refinement failed, keeping Parakeet: \(why, privacy: .public)")
             showRefineHUD("\(request.savedMessage) · not refined", autoHide: true, delay: 4)
+        }
+    }
+
+    // MARK: - Recap
+
+    /// Queue a recap for a transcript that will not change any more.
+    private func scheduleRecap(_ transcript: MeetingTranscriptWriter) {
+        guard recapEnabled, !refinesAbandoned, let config = gateway.config else { return }
+        recapsPending += 1
+        recapChain = Task { [previous = recapChain] in
+            await previous?.value
+            if !self.refinesAbandoned { await self.recap(transcript, config: config) }
+            self.recapsPending -= 1
+        }
+    }
+
+    /// Asks the gateway for a recap and puts it at the top of the saved
+    /// transcript. Any failure leaves the transcript as it is: a log line,
+    /// nothing on screen.
+    private func recap(_ transcript: MeetingTranscriptWriter, config: GatewayConfig) async {
+        let started = Date()
+        let recapper = self.recapper
+        let work = Task { try await transcript.addRecap(using: recapper, config: config) }
+        cancelRunningRecap = { work.cancel() }
+        defer { cancelRunningRecap = nil }
+        do {
+            let written = try await work.value
+            guard !written.isEmpty else {
+                log.info("Recap made, but the transcript is not where it was saved; nothing written")
+                return
+            }
+            log.info("Recap added in \(Int(Date().timeIntervalSince(started)))s")
+            // Not over a refinement's progress line of a later meeting.
+            if refineShowing == nil { showRefineHUD("recap added ✓", autoHide: true, delay: 2) }
+        } catch RecapError.nothingToRecap {
+            log.info("No recap: too little was said")
+        } catch {
+            guard !refinesAbandoned else { return }
+            let why = (error as? GatewayError)?.userMessage ?? String(describing: error)
+            log.error("Recap failed, transcript left as it is: \(why, privacy: .public)")
         }
     }
 

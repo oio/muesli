@@ -17,6 +17,11 @@
 //  timestamped entry is one more `Segment.Kind` case and one more branch in
 //  `renderEntry`.
 //
+//  A finished transcript can get a recap (`setRecap`): a `## Recap` section
+//  between the header list and `## Transcript`. It is put into the file as
+//  it is on disk, so an edit by the user stays; only the app's own recap
+//  section, in that place, is ever replaced.
+//
 //  Layout (as in ora): every meeting has its own folder,
 //  `<meetings folder>/yyyy-MM-dd HH.mm <title>/`, holding `transcript.md`,
 //  the audio (`transcript.wav` while recording, `transcript.m4a` after) and
@@ -67,6 +72,17 @@ nonisolated final class MeetingTranscriptWriter {
     /// rewrite (the Nemotron refinement) can tell whether the user has edited
     /// the file in the meantime.
     private var finalizedModified: Date?
+    /// The recap above the transcript, once one was made (`setRecap`); a
+    /// later rewrite keeps it.
+    private(set) var recap: String?
+    /// `rewriteFinal` wrote `transcript (refined).md` (the user had edited
+    /// the transcript): a recap goes into that file too.
+    private var refinedCopyURL: URL?
+
+    static let recapHeading = "## Recap"
+    static let transcriptHeading = "## Transcript"
+    /// The meeting's title, as in the first line of the file.
+    var title: String { placeholderTitle }
 
     /// `contextTitle` is the user's pre-meeting context line ("Interview with
     /// Alex"); it becomes the placeholder title and the folder's name, so
@@ -223,6 +239,7 @@ nonisolated final class MeetingTranscriptWriter {
         guard untouched else {
             let side = folderURL.appendingPathComponent("transcript (refined).md")
             try write(md, to: side)
+            refinedCopyURL = side
             return side
         }
         try write(md, to: fileURL)
@@ -243,7 +260,109 @@ nonisolated final class MeetingTranscriptWriter {
         md += "- Model: \(modelLine)\n\n"
         md += "## Transcript\n\n"
         md += Self.renderParagraphs(segments.sorted { $0.start < $1.start }, mergeGap: mergeGap)
-        return md
+        return recap.map { Self.insertingRecap($0, into: md) } ?? md
+    }
+
+    // MARK: - Recap
+
+    /// What was said, for the recap: the speech paragraphs as in the file,
+    /// without screenshots and failure markers.
+    func recapSource() -> String {
+        Self.renderParagraphs(segments.filter { $0.kind == .speech }.sorted { $0.start < $1.start },
+                              mergeGap: mergeGap)
+    }
+
+    /// Put `markdown` at the top of the finished transcript, as a `## Recap`
+    /// section before `## Transcript` (replacing the recap that is there, and
+    /// nothing else: see `insertingRecap`). The
+    /// section goes into the file as it is on disk now, so what the user
+    /// changed in it stays; each file is replaced atomically. It also goes
+    /// into `transcript (refined).md` when the refinement wrote one. Returns
+    /// the files written; a blank recap writes nothing.
+    @discardableResult
+    func setRecap(_ markdown: String) throws -> [URL] {
+        let body = Self.recapBody(markdown)
+        guard !body.isEmpty else { return [] }
+        recap = body
+        var written: [URL] = []
+        for url in [fileURL] + (refinedCopyURL.map { [$0] } ?? []) {
+            // A transcript the user moved or deleted is not made again.
+            guard let data = try? Data(contentsOf: url),
+                  let current = String(data: data, encoding: .utf8) else { continue }
+            let untouched = url == fileURL && finalizedModified != nil
+                && Self.modified(fileURL) == finalizedModified
+            let updated = Self.insertingRecap(body, into: current)
+            if updated != current { try write(updated, to: url) }
+            if untouched { finalizedModified = Self.modified(fileURL) }
+            written.append(url)
+        }
+        return written
+    }
+
+    /// A recap as it goes under `## Recap`: trimmed, and with no heading of
+    /// the first or second level (they become `###`), so that the section
+    /// ends where the next `## ` heading of the file begins.
+    static func recapBody(_ markdown: String) -> String {
+        markdown.trimmingCharacters(in: .whitespacesAndNewlines)
+            .components(separatedBy: "\n")
+            .map { line -> String in
+                let text = line.hasSuffix("\r") ? String(line.dropLast()) : line
+                for marker in ["## ", "# "] where text.hasPrefix(marker) {
+                    return "### " + text.dropFirst(marker.count)
+                }
+                return (text == "#" || text == "##") ? "" : text
+            }
+            .joined(separator: "\n")
+    }
+
+    /// `markdown` with `recap` in the app's own place: a `## Recap` section
+    /// between the header list and `## Transcript`. Only a recap section in
+    /// that place is ever replaced (up to the next heading of the first or
+    /// second level); a `## Recap` heading anywhere after `## Transcript`
+    /// is the user's and is not touched. In a file without `## Transcript`
+    /// (the user rewrote it) the section goes after the title and the
+    /// header list and no line is removed. Applying it again with the same
+    /// recap changes nothing.
+    static func insertingRecap(_ recap: String, into markdown: String) -> String {
+        var lines = markdown.components(separatedBy: "\n")
+        func isHeading(_ line: String, _ heading: String) -> Bool {
+            line.trimmingCharacters(in: .whitespaces) == heading
+        }
+        func isBlank(_ line: String) -> Bool {
+            line.trimmingCharacters(in: .whitespaces).isEmpty
+        }
+        let section = [recapHeading, ""] + recap.components(separatedBy: "\n")
+        var at: Int
+        if let transcript = lines.firstIndex(where: { isHeading($0, transcriptHeading) }) {
+            at = transcript
+            if let start = lines[..<transcript].firstIndex(where: { isHeading($0, recapHeading) }) {
+                let end = lines[(start + 1)..<transcript]
+                    .firstIndex { $0.hasPrefix("## ") || $0.hasPrefix("# ") } ?? transcript
+                lines.removeSubrange(start..<end)
+                at = start
+            }
+        } else {
+            at = 0
+            if lines.first?.hasPrefix("# ") == true {
+                at = 1
+                while at < lines.count, lines[at].hasPrefix("- ") { at += 1 }
+            }
+            // This very recap is there already: leave the file alone.
+            let next = lines[at...].firstIndex { !isBlank($0) } ?? lines.endIndex
+            if Array(lines[next...].prefix(section.count)) == section,
+               next + section.count >= lines.count || isBlank(lines[next + section.count]) {
+                return markdown
+            }
+        }
+        // One blank line before the section and one after, whatever blank
+        // lines were there; no other line changes.
+        var rest = Array(lines[at...])
+        while let first = rest.first, isBlank(first) { rest.removeFirst() }
+        var out = Array(lines[..<at])
+        while let last = out.last, isBlank(last) { out.removeLast() }
+        if !out.isEmpty { out.append("") }
+        out += section + [""] + rest
+        return out.joined(separator: "\n")
     }
 
     private func write(_ md: String, to url: URL) throws {

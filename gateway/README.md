@@ -4,7 +4,8 @@ The service that the muesli app sends meeting audio to. It checks a personal API
 applies the limits, forwards the audio to a transcription server (an mlx-audio stt-server with
 Parakeet) and returns the transcript. After a meeting it also takes **refine jobs** (API v1.1):
 windows of the recording that a refine service on the transcription server transcribes again with Nemotron 3.5 Transcribe. It stores no audio and no
-transcript on disk. It also hands out the app itself: the **release mirror** copies the latest
+transcript on disk. It takes **recap jobs** too (API v1.3): the finished transcript, which a language
+model behind it turns into notes for the top of the transcript. It also hands out the app itself: the **release mirror** copies the latest
 GitHub release to this Mac and the gateway serves the DMG and the Sparkle feed without a key
 (see Downloads). The API is `../docs/gateway-api.md`.
 
@@ -16,6 +17,7 @@ Python standard library only (3.11+).
 | `muesli_gateway/keys.py` | key store (hashes only) and the `muesli-keys` command |
 | `muesli_gateway/wav.py` | accepts only 16 kHz mono 16-bit PCM WAV; rewrites it before it goes upstream |
 | `muesli_gateway/refine.py` | refine jobs: the queue, the one worker, the results, the client of the refine service |
+| `muesli_gateway/recap.py` | recap jobs: the prompt, the client of the recap service, the notes as Markdown, the queue |
 | `muesli_gateway/limits.py` | per-key rate limit, daily audio cap, requests in work; wrong keys per client address |
 | `muesli_gateway/upstream.py` | client of the stt-server; maps failures to 502 / 503 |
 | `muesli_gateway/projects.py` | the shared project list: a text file read on change and appended to |
@@ -31,7 +33,9 @@ address: the stt-server at `MUESLI_UPSTREAM_URL` and the refine service at `MUES
 (defaults in `server.Config`). When they run on another machine, forward a local port to each (an
 ssh tunnel, for example), so that audio never crosses a network in clear. Neither upstream is in
 this repository: the first is mlx-audio's server, the second a small service that runs Nemotron 3.5
-Transcribe on one window (its contract is the client in `muesli_gateway/refine.py`).
+Transcribe on one window (its contract is the client in `muesli_gateway/refine.py`). A third
+upstream is optional: the recap service at `MUESLI_RECAP_URL` (see "Recap jobs"), on loopback like
+the others.
 
 Run `bin/muesli-gateway` as a service, `bin/muesli-release-mirror` on a timer (every 10 minutes for
 oio's gateway), and rotate the two logs. How oio's own gateway at `https://muesli.oio.party` is
@@ -141,6 +145,55 @@ so a restart of the gateway forgets every job (the client gets `404` and keeps i
 transcript). A running job that is cancelled or times out cannot be stopped on the server: it finishes
 there, the answer is thrown away, and the next job waits for the service.
 
+## Recap jobs (API v1.3)
+
+`MUESLI_RECAP_URL` is the chat completions URL of the recap service, for example
+`http://127.0.0.1:9000/v1/chat/completions`: any server that speaks the OpenAI chat completions
+protocol and runs a model that can follow the prompt in `muesli_gateway/recap.py`. It must be http on
+loopback, like the other upstreams (forward a port when the model runs elsewhere). Unset or empty, the
+recap routes answer 404 and the app writes transcripts without a recap. `MUESLI_RECAP_MODEL` is the
+model name sent with each request (default `recap`).
+
+`POST /v1/recap/jobs` takes a transcript as JSON and answers `202` with a job id; `GET` and `DELETE`
+on `/v1/recap/jobs/{id}` work as for refine jobs. Jobs of all keys wait in one queue and go to the
+recap service one at a time.
+
+**The gateway writes the prompt.** A request holds a transcript, a title and a project, and nothing in
+it is passed on as an instruction; the model's answer must be the notes' JSON, which the gateway
+checks, cuts to bounded lengths and renders to Markdown itself. So the output is limited to
+meeting-notes fields of bounded length; the gateway does not judge what the notes say. The
+prompt follows the summary prompt of Parley (github.com/SakethKanchi/parley), without its title and
+without talk-time statistics; Parley's licence notice is in `THIRD_PARTY.md`.
+
+What the gateway expects of the recap service: `200` with a chat completion as JSON. Blank bytes
+before the JSON are fine (a service may answer at once and keep the connection alive with them while
+the model works). A connection that is cut, an HTTP error, or an answer that is not a completion is a
+failed job; `<think>…</think>` blocks and code fences around the JSON are taken off.
+
+| | |
+|---|---|
+| body | 512 KiB (`413`), refused on the Content-Length (`recap_max_body`) |
+| jobs per key | 2 not yet fetched (`429`, `Retry-After: 30`; `recap_key_jobs`) |
+| new jobs per key | 4 at once, then 12 an hour (`429`; `recap_burst`, `recap_per_minute`) |
+| transcript given to the model | 60,000 characters (`recap_max_chars`); of a longer one the start, the middle and the end (35/25/40 %), and the result says `truncated` |
+| the model's answer | 4,096 tokens (`recap_max_tokens`) |
+| the recap | summary 800 characters, topic title 120, a point, decision, question or task 300, owner 60 (cut with `…`); 12 topics, 15 entries per list; 8,000 characters of Markdown in all (points are dropped until it fits, else the job fails) |
+| the recap service's answer | 30 minutes in all (`recap_timeout`), 2 minutes without a byte (`recap_silence`), then `failed` / `timeout` |
+| poll | `Retry-After: 10`; polls share the refine jobs' 60 a minute per key |
+| result | as for refine jobs: deleted 10 minutes after its first fetch, 1 hour after it finished, or at `DELETE` |
+
+A long transcript is sampled rather than summarized in parts: one model run per meeting keeps the
+queue short (the recap service runs one recap at a time and may have to load the model for each), and
+the end of a meeting, where things get summed up and handed out, is kept in full weight. The cost is
+that what was said only in a left-out stretch is not in the recap; raise `recap_max_chars` if the
+model and its server can take more.
+
+A failed job is not tried again by the gateway. A recap cannot be interrupted: after a timeout the
+gateway closes its connection and sends the next job, and a job cancelled while it runs keeps the one
+worker until the recap service has answered. Such a job therefore goes on counting toward its key's 2
+jobs until then (unlike a refine job, whose place is free at once), so that submitting and cancelling
+in a loop cannot hold the worker for everyone else.
+
 ## Downloads
 
 People and Sparkle get the app from the gateway, which serves only releases that passed the
@@ -245,14 +298,15 @@ cache is purged or the day is over.
 ## Logs
 
 One JSON object per line on stdout (send it to a file, `gateway.log`, when deployed).
-Never audio, transcript text, a project name, a key, a job id, a path or a query. These are all the lines there are
-(`tests.test_refine.PrivacyTest` holds the request and job lines to this list):
+Never audio, transcript text, a recap, a meeting title, a project name, a key, a job id, a path or a query. These are all the lines there are
+(`tests.test_refine.PrivacyTest` and `tests.test_recap.PrivacyTest` hold the request and job lines to this list):
 
 | Line | Fields |
 |---|---|
-| start (once) | `ts`, `event: "start"`, `port`, `upstream`, `refine` (the two loopback tunnel URLs), `rate_per_minute`, `rate_burst`, `daily_audio`, `concurrency`, `refine_key_jobs` |
-| request (one per request) | `ts`, `status` (499: the client went away), `ms`, `key` (key id, `-` when none was accepted), `route` (`transcribe`, `health`, `refine_submit`, `refine_get`, `refine_cancel`, `projects_list`, `projects_add`, `appcast`, `download`, `download_latest`, `other`), `bytes`, `audio_s`, and on 502/503 `why` (the kind of failure, such as `HTTP 500`, `timed out`, `no connection: ConnectionRefusedError`; never the upstream's words; on a 503 of the project routes the class name of the file error). On the download routes also `sent` (bytes of the file sent), and `why: "timeout"` when a download was cut at `download_timeout` |
+| start (once) | `ts`, `event: "start"`, `port`, `upstream`, `refine` (the two loopback tunnel URLs), `rate_per_minute`, `rate_burst`, `daily_audio`, `concurrency`, `refine_key_jobs`, `recap` (true when a recap service is configured) |
+| request (one per request) | `ts`, `status` (499: the client went away), `ms`, `key` (key id, `-` when none was accepted), `route` (`transcribe`, `health`, `refine_submit`, `refine_get`, `refine_cancel`, `recap_submit`, `recap_get`, `recap_cancel`, `projects_list`, `projects_add`, `appcast`, `download`, `download_latest`, `other`), `bytes`, `audio_s`, and on 502/503 `why` (the kind of failure, such as `HTTP 500`, `timed out`, `no connection: ConnectionRefusedError`; never the upstream's words; on a 503 of the project routes the class name of the file error). On the download routes also `sent` (bytes of the file sent), and `why: "timeout"` when a download was cut at `download_timeout` |
 | refine job (one per job that ran) | `ts`, `event: "refine_job"`, `key`, `result` (`done`, `failed`, `cancelled`), `error` (`""`, `model_error`, `timeout`, `upstream_unavailable`), `why` (as above), `audio_s`, `ms` |
+| recap job (one per job that ran) | `ts`, `event: "recap_job"`, `key`, `result`, `error` (as for a refine job), `why` (as above, or `cut`, `bad answer: no_json` / `bad_json` / `empty` / `too_long`, `bad reply: <class name>`), `chars` (of the transcript), `recap_chars`, `truncated`, `ms` |
 | key store problem | `ts`, `event: "key_store_error"`, `why` |
 | address blocked (once per block) | `ts`, `event: "blocked"`, `client` (12 hex digits of a hash of the address, salted anew at each start), `seconds` |
 | handler error | `ts`, `event: "handler_error"`, `kind` (the exception's class name) |
@@ -278,6 +332,7 @@ python3 -B -m unittest tests.test_failures
 python3 -B -m unittest tests.test_upstream
 python3 -B -m unittest tests.test_server
 python3 -B -m unittest tests.test_refine
+python3 -B -m unittest tests.test_recap
 python3 -B -m unittest tests.test_projects
 python3 -B -m unittest tests.test_downloads
 python3 -B -m unittest tests.test_mirror
@@ -285,7 +340,7 @@ python3 -B -m unittest tests.test_appcast_script
 python3 -B -m unittest tests.test_build_number
 ```
 
-They use temp folders, spare loopback ports, a fake stt-server and a fake refine service (Python
+They use temp folders, spare loopback ports, a fake stt-server, a fake refine service and a fake recap service (Python
 3.11 or newer: on 3.9 a timeout is not told apart from other failures); `tests/fixtures/parakeet-reply.ndjson`
 is a reply recorded from a real stt-server (a test phrase spoken by `say`). The mirror tests use a fake `gh`
 and fake `hdiutil` / `codesign` / `spctl`, written into a temp folder. `test_appcast_script` runs

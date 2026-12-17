@@ -83,6 +83,9 @@ enum UpdateBlocker: Equatable {
     /// A finished meeting is being transcribed again; a relaunch would give
     /// that up (the job is not picked up again after a restart).
     case refining
+    /// The recap of a finished meeting is being made; a relaunch would give
+    /// that up too.
+    case recapping
     /// Someone is typing in Settings or in the meeting-name prompt.
     case windowOpen
 
@@ -90,6 +93,7 @@ enum UpdateBlocker: Equatable {
         switch self {
         case .meeting: "muesli \(version) installs after the meeting"
         case .refining: "muesli \(version) installs after the refinement"
+        case .recapping: "muesli \(version) installs after the recap"
         case .windowOpen: "muesli \(version) installs when its window is closed"
         }
     }
@@ -143,8 +147,8 @@ final class DeferredInstall {
     }
 
     /// The person chose "Restart to Update": no waiting for idle polls, and an
-    /// open window does not count (they asked). A meeting or a refinement
-    /// still does.
+    /// open window does not count (they asked). A meeting, a refinement or a
+    /// recap still does.
     @discardableResult
     func installNow() -> Outcome {
         guard install != nil else { return .nothingPending }

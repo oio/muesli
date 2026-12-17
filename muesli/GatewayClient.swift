@@ -15,6 +15,11 @@
 //  v1.2 adds the shared project list: `projects` and `addProject`, single
 //  short requests; ProjectStore decides when to send them.
 //
+//  v1.3 adds the recap jobs (notes on the finished transcript, by a language
+//  model behind the gateway): `createRecapJob`, `recapJob` and
+//  `cancelRecapJob`, single requests like the refine ones; MeetingRecapper
+//  owns the waiting.
+//
 
 import Foundation
 
@@ -151,6 +156,32 @@ nonisolated struct RefineJobStatus: Sendable, Equatable {
 }
 
 nonisolated struct RefineJobTicket: Sendable, Equatable {
+    var id: String
+    var retryAfter: TimeInterval?
+}
+
+/// A finished recap job: Markdown for the top of the transcript.
+nonisolated struct RecapJobResult: Sendable, Equatable {
+    var markdown: String
+    /// The transcript was longer than the model reads; the recap is made
+    /// from its start, middle and end.
+    var truncated: Bool
+}
+
+nonisolated enum RecapJobState: Sendable, Equatable {
+    case queued(position: Int?)
+    case running
+    case done(RecapJobResult)
+    /// `model_error`, `timeout` or `upstream_unavailable`.
+    case failed(reason: String)
+}
+
+nonisolated struct RecapJobStatus: Sendable, Equatable {
+    var state: RecapJobState
+    var retryAfter: TimeInterval?
+}
+
+nonisolated struct RecapJobTicket: Sendable, Equatable {
     var id: String
     var retryAfter: TimeInterval?
 }
@@ -304,6 +335,84 @@ nonisolated final class GatewayClient: Sendable {
         request.timeoutInterval = 5
         request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
         _ = try await exchange(request, body: nil, session: session, accepting: [200, 204])
+    }
+
+    // MARK: - Recap jobs (v1.3)
+
+    /// POST /v1/recap/jobs: send the finished transcript for a recap. One
+    /// request, no retry here. The gateway writes the prompt; this sends the
+    /// text and what the meeting is called. A gateway without a recap
+    /// service answers `.http(status: 404)`.
+    func createRecapJob(transcript: String, title: String? = nil, project: String? = nil,
+                        language: String? = nil, config: GatewayConfig) async throws -> RecapJobTicket {
+        var request = URLRequest(url: config.baseURL.appending(path: "v1/recap/jobs"))
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        var fields = ["transcript": transcript]
+        if let title, !title.isEmpty { fields["title"] = title }
+        if let project, !project.isEmpty { fields["project"] = project }
+        if let language, !language.isEmpty { fields["language"] = language }
+        let body = try JSONEncoder().encode(fields)
+        let (data, http) = try await exchange(request, body: body, session: session,
+                                              accepting: [200, 202])
+        struct Body: Decodable { var job: String }
+        guard let answer = try? JSONDecoder().decode(Body.self, from: data), !answer.job.isEmpty else {
+            throw GatewayError.badResponse
+        }
+        return RecapJobTicket(id: answer.job, retryAfter: Self.retryAfter(http))
+    }
+
+    /// GET /v1/recap/jobs/{id}: one poll, no retry here. An unknown, expired
+    /// or foreign id is `.http(status: 404)`.
+    func recapJob(id: String, config: GatewayConfig) async throws -> RecapJobStatus {
+        let url = config.baseURL.appending(path: "v1/recap/jobs").appending(component: id)
+        var request = URLRequest(url: url)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 30
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        let (data, http) = try await exchange(request, body: nil, session: session, accepting: [200])
+        return RecapJobStatus(state: try Self.decodeRecapJob(data), retryAfter: Self.retryAfter(http))
+    }
+
+    /// DELETE /v1/recap/jobs/{id}: give a job up. One short try, best effort.
+    func cancelRecapJob(id: String, config: GatewayConfig) async throws {
+        let url = config.baseURL.appending(path: "v1/recap/jobs").appending(component: id)
+        var request = URLRequest(url: url)
+        request.httpMethod = "DELETE"
+        request.timeoutInterval = 5
+        request.setValue("Bearer \(config.apiKey)", forHTTPHeaderField: "Authorization")
+        _ = try await exchange(request, body: nil, session: session, accepting: [200, 204])
+    }
+
+    static func decodeRecapJob(_ data: Data) throws -> RecapJobState {
+        struct Body: Decodable {
+            var status: String
+            var position: Int?
+            var recap: String?
+            var truncated: Bool?
+            var error: String?
+        }
+        guard let body = try? JSONDecoder().decode(Body.self, from: data) else {
+            throw GatewayError.badResponse
+        }
+        switch body.status {
+        case "queued":
+            return .queued(position: body.position)
+        case "running":
+            return .running
+        case "failed":
+            return .failed(reason: body.error ?? "unknown")
+        case "done":
+            // "done" without a recap is not an answer of the contract.
+            guard let recap = body.recap,
+                  !recap.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                throw GatewayError.badResponse
+            }
+            return .done(RecapJobResult(markdown: recap, truncated: body.truncated ?? false))
+        default:
+            throw GatewayError.badResponse
+        }
     }
 
     // MARK: - Projects (v1.2)

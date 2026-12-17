@@ -4,8 +4,9 @@ It listens on 127.0.0.1 only (there is no setting for the address), checks a
 personal API key, applies the limits, sends the audio to the stt-server
 through the ssh tunnel and returns the transcript. After a meeting it also
 takes refine jobs (v1.1, refine.py): windows of the recording that the
-refine service transcribes again with Nemotron. Nothing of a meeting is
-written to disk. The one file it writes is the shared project list
+refine service transcribes again with Nemotron, and recap jobs (v1.3,
+recap.py): the finished transcript, for notes by a language model. Nothing
+of a meeting is written to disk. The one file it writes is the shared project list
 (projects.py): names that the app offers when a meeting starts.
 It also hands out the app itself, without a key and read-only: the Sparkle
 feed and the DMGs that the release mirror (mirror.py) put in one folder.
@@ -24,12 +25,13 @@ import threading
 import time
 import urllib.parse
 
-from . import keys, limits, projects, refine, releases, upstream, wav
+from . import keys, limits, projects, recap, refine, releases, upstream, wav
 
 MIB = 1024 * 1024
 LANGUAGE = re.compile(r"^[A-Za-z]{2,3}(-[A-Za-z0-9]{2,8})?$")
 WAV_TYPES = ("audio/wav", "audio/x-wav", "audio/wave", "audio/vnd.wave")
 JOBS_PATH = "/v1/refine/jobs"
+RECAP_PATH = "/v1/recap/jobs"
 PROJECTS_PATH = "/v1/projects"
 JOB_ID = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 APPCAST_PATH = "/appcast.xml"
@@ -96,6 +98,20 @@ class Config:
         "projects_max_body": 1024,       # bytes of a POST body; then 413 too_large
         "projects_per_minute": 60.0,     # per key, both methods
         "projects_burst": 30,
+        # Recap jobs (contract v1.3): notes on a finished transcript, by a language model.
+        "recap_url": "",                 # an OpenAI-style chat completions URL on loopback;
+                                         # empty: the recap routes answer 404
+        "recap_model": "recap",          # the model name sent to it
+        "recap_max_body": 512 * 1024,    # contract: 413 too_large above
+        "recap_max_chars": 60000,        # of transcript given to the model; a longer one is sampled
+        "recap_max_tokens": 4096,        # the model's answer
+        "recap_key_jobs": 2,             # contract: per key, jobs not yet fetched
+        "recap_per_minute": 0.2,         # per key, submits: 12 an hour sustained
+        "recap_burst": 4,                # per key, at once
+        "recap_timeout": 1800.0,         # seconds the recap service has in all, then "timeout"
+        "recap_silence": 120.0,          # seconds without a byte from it (it sends keep-alives)
+        "recap_body_timeout": 120.0,     # seconds to receive the transcript
+        "recap_poll": 10,                # Retry-After of 202, queued and running
     }
 
     def __init__(self, environ=None, **overrides):
@@ -156,6 +172,18 @@ class Gateway:
             log=log,
             # Refine audio counts toward the key's daily cap, like live audio: once it is done.
             on_done=self.daily.add)
+        # Recap jobs: a queue of their own, results kept as long as refine's.
+        self.recap_rate = limits.RateLimiter(config.recap_per_minute, config.recap_burst, clock)
+        self.recaps = None
+        if config.recap_url:
+            self.recap = recap.RecapUpstream(
+                config.recap_url, config.recap_model, config.recap_timeout,
+                silence=config.recap_silence, max_chars=config.recap_max_chars,
+                max_tokens=config.recap_max_tokens)
+            self.recaps = recap.Jobs(
+                self.recap, config.recap_model, key_jobs=config.recap_key_jobs,
+                result_ttl=config.refine_result_ttl, fetched_ttl=config.refine_fetched_ttl,
+                clock=clock, sweep_every=config.refine_sweep_every, log=log)
         self.downloads = threading.BoundedSemaphore(config.download_concurrency)
         self.projects = (projects.Projects(config.projects_file, config.projects_max)
                          if config.projects_file else None)
@@ -294,19 +322,28 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 allowed, name, action = "POST", "projects_add", self.projects_add
             else:
                 allowed, name, action = "GET", "projects_list", self.projects_list
-        elif path.startswith(JOBS_PATH + "/"):
-            job_id = path[len(JOBS_PATH) + 1:]
+        elif path == RECAP_PATH and self.gateway.recaps is not None:
+            allowed, name, action = "POST", "recap_submit", self.recap_submit
+        elif path.startswith(JOBS_PATH + "/") or (
+                path.startswith(RECAP_PATH + "/") and self.gateway.recaps is not None):
+            kind = "refine" if path.startswith(JOBS_PATH + "/") else "recap"
+            jobs = self.gateway.jobs if kind == "refine" else self.gateway.recaps
+            poll = self.gateway.config.refine_poll if kind == "refine" else self.gateway.config.recap_poll
+            job_id = path[len(JOBS_PATH if kind == "refine" else RECAP_PATH) + 1:]
             if "/" in job_id:
                 raise Reply(404, "not_found")
             if method == "DELETE":
-                allowed, name, action = "DELETE", "refine_cancel", lambda key_id: self.refine_cancel(key_id, job_id)
+                allowed, name = "DELETE", kind + "_cancel"
+                action = lambda key_id: self.job_cancel(jobs, key_id, job_id)
             else:
-                allowed, name, action = "GET", "refine_get", lambda key_id: self.refine_get(key_id, job_id)
+                allowed, name = "GET", kind + "_get"
+                action = lambda key_id: self.job_get(jobs, poll, key_id, job_id)
         else:
             raise Reply(404, "not_found")
         self.record["route"] = name
         if method != allowed:
-            several = {"refine_get": "GET, DELETE", "projects_list": "GET, POST"}
+            several = {"refine_get": "GET, DELETE", "recap_get": "GET, DELETE",
+                       "projects_list": "GET, POST"}
             raise Reply(405, "method_not_allowed", Allow=several.get(name, allowed))
         scheme, _, presented = self.headers.get("Authorization", "").partition(" ")
         presented = presented.strip() if scheme.lower() == "bearer" else ""
@@ -490,28 +527,74 @@ class Handler(http.server.BaseHTTPRequestHandler):
             raise full
         return 202, {"job": job_id, "status": "queued"}, {"Retry_After": config.refine_poll}
 
-    def refine_get(self, key_id, job_id):
-        """GET /v1/refine/jobs/{id}: the job's state, or its result once."""
-        gateway = self.gateway
-        wait = gateway.poll_rate.take(key_id)
+    def recap_submit(self, key_id):
+        """POST /v1/recap/jobs: take one transcript, answer 202 with a job id.
+        The prompt is the gateway's own (recap.py): nothing in the body is one."""
+        gateway, config = self.gateway, self.gateway.config
+        if self.headers.get("Transfer-Encoding"):
+            raise Reply(411, "length_required")
+        length = self.declared_length()
+        if length is None:
+            raise Reply(411, "length_required")
+        if length > config.recap_max_body:
+            raise Reply(413, "too_large")
+        full = Reply(429, "rate_limited", Retry_After=3 * config.recap_poll)
+        if not gateway.recaps.room(key_id):
+            raise full
+        wait = gateway.recap_rate.take(key_id)
+        if wait:
+            raise Reply(429, "rate_limited", Retry_After=wait)
+        if not gateway.in_flight.enter(key_id):
+            raise Reply(429, "rate_limited", Retry_After=2)
+        try:
+            body = self.read_body(length, config.recap_body_timeout)
+        finally:
+            gateway.in_flight.leave(key_id)
+        self.record["bytes"] = len(body)
+        try:
+            asked = json.loads(body.decode("utf-8"))
+        except ValueError:
+            raise Reply(400, "bad_request")
+        del body
+        if not isinstance(asked, dict):
+            raise Reply(400, "bad_request")
+        transcript = asked.get("transcript")
+        fields = [asked.get(name, "") for name in ("title", "project", "language")]
+        if not isinstance(transcript, str) or not transcript.strip() or \
+                not all(isinstance(value, str) for value in fields):
+            raise Reply(400, "bad_request")
+        language = fields[2].strip()
+        if language.lower() in ("", "auto"):
+            language = None
+        elif not LANGUAGE.match(language):
+            raise Reply(400, "bad_request")
+        job_id = gateway.recaps.submit(key_id, recap.Request(
+            transcript.strip(), recap.one_line(fields[0], recap.MAX_TITLE),
+            recap.one_line(fields[1], recap.MAX_TITLE), language))
+        if job_id is None:
+            raise full
+        return 202, {"job": job_id, "status": "queued"}, {"Retry_After": config.recap_poll}
+
+    def job_get(self, jobs, poll, key_id, job_id):
+        """GET /v1/refine/jobs/{id} or /v1/recap/jobs/{id}: the job's state, or its result."""
+        wait = self.gateway.poll_rate.take(key_id)
         if wait:
             raise Reply(429, "rate_limited", Retry_After=wait)
         # Another key's job, an unknown id and an expired one look the same.
-        body = gateway.jobs.get(key_id, job_id) if JOB_ID.match(job_id) else None
+        body = jobs.get(key_id, job_id) if JOB_ID.match(job_id) else None
         if body is None:
             raise Reply(404, "not_found")
         if body["status"] in ("queued", "running"):
-            return 200, body, {"Retry_After": gateway.config.refine_poll}
+            return 200, body, {"Retry_After": poll}
         return 200, body, {}
 
-    def refine_cancel(self, key_id, job_id):
-        """DELETE /v1/refine/jobs/{id}: cancel a queued job, abandon a running one,
-        delete a finished one. The key's place is free at once."""
-        gateway = self.gateway
-        wait = gateway.poll_rate.take(key_id)
+    def job_cancel(self, jobs, key_id, job_id):
+        """DELETE of a job: cancel a queued one, abandon a running one, delete a
+        finished one. The key's place is free at once."""
+        wait = self.gateway.poll_rate.take(key_id)
         if wait:
             raise Reply(429, "rate_limited", Retry_After=wait)
-        if not (JOB_ID.match(job_id) and gateway.jobs.cancel(key_id, job_id)):
+        if not (JOB_ID.match(job_id) and jobs.cancel(key_id, job_id)):
             raise Reply(404, "not_found")
         return 204, None, {}
 
@@ -671,7 +754,8 @@ def main():
     log(event="start", port=server.server_address[1], upstream=config.upstream_url,
         rate_per_minute=config.rate_per_minute, rate_burst=config.rate_burst,
         daily_audio=config.daily_audio, concurrency=config.concurrency,
-        refine=config.refine_url, refine_key_jobs=config.refine_key_jobs)
+        refine=config.refine_url, refine_key_jobs=config.refine_key_jobs,
+        recap=bool(config.recap_url))
     try:
         server.serve_forever()
     except KeyboardInterrupt:

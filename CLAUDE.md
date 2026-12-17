@@ -10,7 +10,8 @@ transcript. It captures the microphone and the system audio output as two separa
 into speech chunks, sends the chunks to the muesli gateway for transcription, and writes a markdown
 transcript, an audio file and screenshots into a per-meeting folder on the user's Mac. After the meeting
 the recording is transcribed again with Nemotron, also through the gateway, and that transcript replaces
-the live one. It is made for the oio team; anyone can build it and point it at a gateway of their own
+the live one; then a language model behind the gateway writes a recap that goes at the top of the
+transcript. It is made for the oio team; anyone can build it and point it at a gateway of their own
 (`gateway/`).
 
 muesli is a fork of ora. It keeps only ora's meeting recording and transcription; everything else was
@@ -141,8 +142,8 @@ scheduled check has found one; greyed out when the build has no updater), **Quit
   (`meeting.isActive`), so no update window comes up during one. A check from the menu always runs.
 - Updates install silently (`SUAutomaticallyUpdate`): Sparkle downloads in the background, and
   `updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)` hands the install to `DeferredInstall`,
-  which runs it after `idlePollsNeeded` idle polls in a row (5 s timer; busy = `meeting.isActive` or
-  refining). `shouldPostponeRelaunchForUpdate` re-checks right before the relaunch. After the relaunch,
+  which runs it after `idlePollsNeeded` idle polls in a row (5 s timer; busy = `meeting.isActive`,
+  refining or recapping). `shouldPostponeRelaunchForUpdate` re-checks right before the relaunch. After the relaunch,
   `noteLaunch` compares `CFBundleShortVersionString` with `lastLaunchedVersion` and shows
   "muesli has been updated!" once (test pairs must differ in the short version, not only the build).
 - muesli has no Dock icon, so Sparkle's window for a scheduled find can open behind other windows.
@@ -160,8 +161,8 @@ The Settings window (`ContentView.swift`) has five sections:
 
 - **Gateway**: URL, API key, and **Test connection** (`GET /v1/health`) with a status row.
 - **Microphone**: input device picker (system default or a pinned device) and a refresh button.
-- **Meetings**: destination folder, **Keep audio recording (.m4a)** and **Refine transcript with
-  Nemotron after the meeting**.
+- **Meetings**: destination folder, **Keep audio recording (.m4a)**, **Refine transcript with
+  Nemotron after the meeting** and **Add a recap at the top of the transcript**.
 - **Screenshots**: the hotkey recorder (`ShortcutRecorder`) and, when registration failed, the reason.
 - **Vocabulary**: rule count and the editor sheet (`VocabularyEditor`).
 
@@ -175,6 +176,7 @@ Storage:
 | Meetings folder | UserDefaults `meetingsFolder` (default `~/Documents/muesli-meetings`) |
 | Keep audio | UserDefaults `meetingKeepAudio` (default on) |
 | Nemotron refinement | UserDefaults `meetingRefineWithNemotron` (default on) |
+| Recap | UserDefaults `meetingRecap` (default on) |
 | Screenshot hotkey | UserDefaults `screenshotShortcut` (JSON: key code + Carbon modifiers; default ⇧⌘7) |
 | Vocabulary rules | UserDefaults `vocabRules` (JSON) |
 | Project list | UserDefaults `projectList` (the gateway's last list) and `projectPending` (names not yet accepted) |
@@ -202,7 +204,7 @@ a network in clear. `GatewayConfig` is nil when the URL is unusable or the key i
 
 ## Gateway client
 
-The contract is `docs/gateway-api.md` (v1 for live transcription, v1.1 for the refine jobs, v1.2 for the shared project list). The gateway service itself lives in `gateway/`. The gateway
+The contract is `docs/gateway-api.md` (v1 for live transcription, v1.1 for the refine jobs, v1.2 for the shared project list, v1.3 for the recap jobs). The gateway service itself lives in `gateway/`. The gateway
 checks the personal API key and forwards the audio to a transcription server; the app only
 ever talks to the gateway. Never put a key in the repo, and no host name other than the public default
 `https://muesli.oio.party`. How oio's gateway is deployed is in the operator's notes, outside this
@@ -228,6 +230,11 @@ repository; nothing here should name its machines, ports or accounts.
   are one request with no retry; `NemotronRefiner` owns the waiting. A 404 is
   `.http(status: 404)`. The upload uses a second session with a 15-minute resource timeout, because a
   20-minute window is up to 38 MB and the live session gives a request 120 s.
+- `createRecapJob(transcript:title:project:language:config:)` does `POST /v1/recap/jobs` with a JSON
+  body (accepts 202); `recapJob(id:config:)` and `cancelRecapJob(id:config:)` are the `GET` and the
+  `DELETE`, as for refine jobs. `RecapJobState` is `.queued(position:)`, `.running`,
+  `.done(RecapJobResult)` (Markdown and `truncated`) or `.failed(reason:)`; `done` without a recap is
+  `.badResponse`. `MeetingRecapper` owns the waiting. The app never sends a prompt: the gateway writes it.
 - `GatewayError` maps the wire: 401 `.unauthorized`, 413 `.tooLarge(reason:)`, 415 `.unsupportedAudio`,
   429 `.rateLimited(retryAfter:)`, 502/503 `.upstream(status:retryAfter:)`, any other status `.http`,
   no HTTP answer `.transport`, an undecodable 200 `.badResponse`, and `.notConfigured`. Each has a short
@@ -484,6 +491,14 @@ therefore 3 to 30 s (a final flushed chunk can be shorter), far inside the gatew
   it. `finalize` remembers the file's modification date. If it changed (the user edited the saved
   transcript while the refinement ran), the file is left alone and the new version goes to
   `transcript (refined).md` next to it.
+- `setRecap` puts a `## Recap` section between the header list and `## Transcript` (see "Recap"). It
+  edits the file as it is on disk and replaces it atomically. `insertingRecap` is a pure function and
+  must never delete the user's text: it replaces only a `## Recap` section that sits before
+  `## Transcript` (the app's own place, up to the next `#`/`##` heading); a `## Recap` heading after
+  `## Transcript` is the user's and stays; in a file without `## Transcript` it inserts after the header
+  list and removes nothing. Applying it twice with the same recap changes nothing.
+  The writer remembers the recap, so a later `rewriteFinal` keeps it, and the recap's own write does
+  not count as an edit by the user.
 - A new kind of timestamped entry is one more `Segment.Kind` case plus one more branch in `renderEntry`.
   The screenshot entry was added that way (next section).
 
@@ -581,6 +596,37 @@ moved to the transcription server: the app has no Nemotron code, no MLX LM and n
 - Memory: both channels are held as floats until the meeting's refinement ends (about 460 MB per hour
   of meeting), as in ora.
 
+### Recap (`MeetingRecapper`)
+
+With **Add a recap at the top of the transcript** on (`meetingRecap`, default on), a finished
+transcript gets a `## Recap` section above `## Transcript`: a short summary, then `### Topics`,
+`### Decisions`, `### Open questions` and `### Action items` (by owner, as checkboxes), each only when
+there is something in it. A language model behind the gateway writes it (contract v1.3); the app has
+no model and no prompt. There are no talk-time statistics, on purpose.
+
+- **When.** Once the transcript is settled: at the end of the meeting's refinement, whether it
+  succeeded or not (`scheduleRefine`), or right after finalize when there is no refinement
+  (`scheduleRecap`). Recaps have a chain of their own (`recapChain`), so a recap that waits for the
+  model does not hold the next meeting's refinement back.
+- **What is sent.** `MeetingTranscriptWriter.recapSource()`: the speech paragraphs as in the file,
+  without screenshots and failure markers, plus the title and the project. Under
+  `MeetingRecapper.minimumWords` (30) words nothing is sent.
+- **Client** (`MeetingRecapper.recap`): `POST /v1/recap/jobs` (429, 503 and transport errors retried,
+  5 tries), then polls like the refiner. Limits (`Timing`): 35 minutes running, 3 hours queued, 30
+  minutes without an answer. Giving up cancels the job (`DELETE`), except after a 404. A running
+  recap that is cancelled keeps one of the key's 2 places until the model has answered (the gateway's
+  rule), and a quit in the middle of the `POST` can leave a job nobody fetches (it holds a place for
+  up to an hour). Either way one place is left, and a full key is a 429 that the submit retries. A `truncated`
+  result (the transcript was longer than the model reads) gets `truncatedNote` under it.
+- **Into the file.** `MeetingTranscriptWriter.addRecap(using:config:)` asks and then calls `setRecap`,
+  which writes `transcript.md` and, when the refinement saved one, `transcript (refined).md`. What the
+  user changed in the file stays; a transcript that was moved away is not made again.
+- **Any failure leaves the transcript as it is**: one log line (category `Meeting`), nothing on
+  screen. A gateway without a recap service answers 404, which is such a failure. Success shows
+  `recap added ✓` for a moment.
+- **Quit and updates.** `isRecapping` holds an update back like `isRefining` (`UpdateBlocker.recapping`),
+  and `abandonRefinements()` gives recaps up too. A recap is not picked up again after a relaunch.
+
 ### HUD and start prompt
 
 - `HUD` is a floating top-right `NSPanel` (`.hudWindow` material, nonactivating). During a meeting it
@@ -642,7 +688,8 @@ changing capture setup.
 Do not reintroduce these unless the maintainers ask for it:
 
 - Push-to-talk dictation, the local LLM and everything around it (MLX LM, presets, system prompts, model
-  downloads), the meeting recap, summary and LLM-generated title.
+  downloads), and the LLM-generated title. (ora's local recap is not there either; muesli's recap is
+  made behind the gateway, see "Recap".)
 - Local speech-to-text. Parakeet and Nemotron are not downloaded or run on the Mac.
 - Text injection into other apps and the Accessibility permission. The one global hotkey is the
   screenshot hotkey (Carbon, no Accessibility).
@@ -683,6 +730,11 @@ those areas, test with a signed installed build and check what applies:
   meeting started while the first is being refined, editing the saved transcript during a refinement
   (`transcript (refined).md`), quitting during a refinement (the gateway log shows the DELETE, and the
   next meeting's upload is not rate limited), and the setting off.
+- Recap against the real gateway: a meeting with a refinement (the recap appears above `## Transcript`
+  some minutes after "transcript refined", in the meeting's language), one with the refinement off,
+  the recap service down (transcript untouched, one log line), a transcript edited before the recap
+  arrives (the edit stays), quitting while a recap is pending (the gateway log shows the DELETE), and
+  the setting off.
 - Unplugging or switching off a Bluetooth headset mid-meeting: the menu, the HUD and Stop must stay
   responsive while the mic is rebuilt.
 - Screenshot hotkey: in a meeting (PNG in the meeting's `screenshots` folder, line in the transcript at the right time,
@@ -706,11 +758,12 @@ App sources, in `muesli/`:
 | `AppModel.swift` | the one model object; launch warm-up |
 | `ContentView.swift` | Settings window |
 | `GatewaySettings.swift` | gateway URL, API key in the Keychain, `SecretStore`, connection status |
-| `GatewayClient.swift` | HTTP client (transcribe, health, refine jobs), `GatewayError`, `GatewayRetryPolicy`, `WAVEncoder`, `AlignedSentence` |
+| `GatewayClient.swift` | HTTP client (transcribe, health, refine jobs, recap jobs, projects), `GatewayError`, `GatewayRetryPolicy`, `WAVEncoder`, `AlignedSentence` |
 | `NemotronRefiner.swift` | refine-jobs client: windows, upload, poll, timeout |
+| `MeetingRecapper.swift` | recap-jobs client: send the transcript, poll, timeout; `addRecap` |
 | `TranscriptRefinement.swift` | refined words to labelled segments, WAV read-back, mixdown |
 | `GatewayCircuit.swift` | cool-down, probe and 401 halt |
-| `MeetingSession.swift` | meeting state machine, tick loop, finalize, background refinement |
+| `MeetingSession.swift` | meeting state machine, tick loop, finalize, background refinement and recap |
 | `MeetingTranscriber.swift` | chunk to transcript lines, failure markers, finalize retry |
 | `MicRecorder.swift` | microphone capture |
 | `SystemAudioTap.swift` | system audio capture |
@@ -722,7 +775,7 @@ App sources, in `muesli/`:
 | `DiarizationWorker.swift` | Sortformer actor |
 | `SpeakerMapper.swift` | maps speaker spans onto sentences |
 | `TranscriptPostProcessor.swift` | vocabulary rules, hallucination filter |
-| `MeetingTranscriptWriter.swift` | meeting folder, crash-safe markdown transcript, screenshot paths |
+| `MeetingTranscriptWriter.swift` | meeting folder, crash-safe markdown transcript, screenshot paths, the recap section |
 | `MeetingAudioWriter.swift` | rolling WAV, channel read-back, AAC encode |
 | `ScreenCapturer.swift` | `ScreenCapturing` protocol, ScreenCaptureKit capturer, `ScreenshotTaker` |
 | `HotKeyManager.swift`, `ScreenshotShortcut.swift`, `ShortcutRecorder.swift` | Carbon hotkey, its value and storage, the Settings recorder |

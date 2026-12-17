@@ -92,6 +92,8 @@ struct ContentView: View {
                 Toggle("Keep audio recording (.m4a)", isOn: $meeting.keepAudio)
                 Toggle("Refine transcript with Nemotron after the meeting", isOn: $meeting.refineWithNemotron)
                     .help("After the meeting is saved, the recording is transcribed again with NVIDIA Nemotron 3.5 Transcribe on the oio server (a few minutes per hour of audio). Nothing is downloaded to this Mac. If it fails, the live transcript is kept.")
+                Toggle("Add a recap at the top of the transcript", isOn: $meeting.recapEnabled)
+                    .help("When the transcript is final, a language model on the oio server reads it and writes a recap: a summary, the topics, the decisions, the open questions and who does what. It appears at the top of the transcript a few minutes later. If it fails, the transcript stays as it is.")
                 Text("Each meeting gets its own folder here, with the transcript, the audio and the screenshots. They stay on your Mac. If part of a meeting could not be transcribed, its audio is kept even with this off.")
                     .font(.footnote)
                     .foregroundStyle(.secondary)

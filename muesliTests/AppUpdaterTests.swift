@@ -204,6 +204,7 @@ struct AppUpdaterTests {
     @Test func waitMessagesNameTheVersionAndTheReason() {
         #expect(UpdateBlocker.meeting.waitMessage(version: "1.0.3") == "muesli 1.0.3 installs after the meeting")
         #expect(UpdateBlocker.refining.waitMessage(version: "1.0.3") == "muesli 1.0.3 installs after the refinement")
+        #expect(UpdateBlocker.recapping.waitMessage(version: "1.0.3") == "muesli 1.0.3 installs after the recap")
     }
 
     /// The tests are hosted in the app, so `Bundle.main` is muesli.app: this

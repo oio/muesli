@@ -203,6 +203,192 @@ struct MeetingTranscriptWriterTests {
         #expect(try String(contentsOf: written, encoding: .utf8).contains("You: Refined line."))
     }
 
+    // MARK: Recap
+
+    private static let recap = "They agreed.\n\n### Action items\n\n**You**\n- [ ] Send it"
+
+    private func finishedWriter(project: String? = nil) throws -> MeetingTranscriptWriter {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("muesli-writer-tests-\(UUID().uuidString)")
+        let w = try MeetingTranscriptWriter(folder: dir, date: Date(timeIntervalSince1970: 1_800_000_000),
+                                            contextTitle: "Budget call", project: project)
+        try w.append(start: 1, end: 2, label: "You", text: "Live line.")
+        try w.appendScreenshot(at: 3, relativePath: "screenshots/00.00.03-1.png")
+        try w.appendFailure(start: 10, end: 20, label: "Them")
+        try w.append(start: 30, end: 32, label: "Them", text: "Their line.")
+        try w.finalize(duration: 65, modelLine: "parakeet (gateway)")
+        return w
+    }
+
+    @Test func recapGoesBetweenTheHeaderListAndTheTranscript() throws {
+        let w = try finishedWriter(project: "alpha")
+        let before = try String(contentsOf: w.fileURL, encoding: .utf8)
+        #expect(try w.setRecap(Self.recap + "\n\n") == [w.fileURL])
+        let md = try String(contentsOf: w.fileURL, encoding: .utf8)
+        let parts = before.components(separatedBy: "## Transcript")
+        #expect(parts.count == 2)
+        #expect(parts[0].hasSuffix("- Model: parakeet (gateway)\n\n"))
+        // Nothing else moved: header, then the section, then the transcript as it was.
+        #expect(md == parts[0] + "## Recap\n\n" + Self.recap + "\n\n## Transcript" + parts[1])
+        #expect(md.contains("- Project: alpha\n"))
+        #expect(w.recap == Self.recap)
+    }
+
+    @Test func settingARecapAgainNeverMakesTwoSections() throws {
+        let w = try finishedWriter()
+        try w.setRecap(Self.recap)
+        let once = try String(contentsOf: w.fileURL, encoding: .utf8)
+        try w.setRecap(Self.recap)
+        #expect(try String(contentsOf: w.fileURL, encoding: .utf8) == once)
+        try w.setRecap("Another one.")
+        let md = try String(contentsOf: w.fileURL, encoding: .utf8)
+        #expect(md.components(separatedBy: "## Recap").count == 2)
+        #expect(md.contains("## Recap\n\nAnother one.\n\n## Transcript\n\n[00:00:01] You: Live line."))
+        #expect(!md.contains("They agreed."))
+        // No temp file is left next to it.
+        let names = try FileManager.default.contentsOfDirectory(atPath: w.folderURL.path)
+        #expect(names.filter { $0.hasSuffix(".tmp") }.isEmpty)
+    }
+
+    @Test func insertingARecapIsIdempotentAndReplacesTheAppsOwnSection() {
+        let plain = "# T\n- Started: x\n- Model: m\n\n## Transcript\n\n[00:00:01] You: Hi.\n"
+        let once = MeetingTranscriptWriter.insertingRecap("R1", into: plain)
+        #expect(once == "# T\n- Started: x\n- Model: m\n\n## Recap\n\nR1\n\n## Transcript\n\n[00:00:01] You: Hi.\n")
+        #expect(MeetingTranscriptWriter.insertingRecap("R1", into: once) == once)
+        let old = "# T\n- Started: x\n\n## Recap\n\nold\n\n### Topics\n- a\n\n\n## Transcript\n\nbody\n"
+        #expect(MeetingTranscriptWriter.insertingRecap("R2", into: old)
+                == "# T\n- Started: x\n\n## Recap\n\nR2\n\n## Transcript\n\nbody\n")
+    }
+
+    @Test func aRecapHeadingOfTheUsersAfterTheTranscriptIsNeverTouched() {
+        let notes = "\n## Recap\n\nMy own recap, written by hand.\n- with a list\n\n## Next steps\n\nCall Alex.\n"
+        let plain = "# T\n- Started: x\n\n## Transcript\n\n[00:00:01] You: Hi.\n" + notes
+        let once = MeetingTranscriptWriter.insertingRecap("R1", into: plain)
+        #expect(once == "# T\n- Started: x\n\n## Recap\n\nR1\n\n## Transcript\n\n[00:00:01] You: Hi.\n" + notes)
+        // Again, and with another recap: the app's section changes, the user's stays.
+        #expect(MeetingTranscriptWriter.insertingRecap("R1", into: once) == once)
+        let twice = MeetingTranscriptWriter.insertingRecap("R2", into: once)
+        #expect(twice == "# T\n- Started: x\n\n## Recap\n\nR2\n\n## Transcript\n\n[00:00:01] You: Hi.\n" + notes)
+    }
+
+    @Test func aSectionTheUserPutBetweenRecapAndTranscriptStays() {
+        let edited = "# T\n- Started: x\n\n## Recap\n\nold\n\n## My notes\n\nKeep me.\n\n## Transcript\n\nbody\n"
+        #expect(MeetingTranscriptWriter.insertingRecap("R2", into: edited)
+                == "# T\n- Started: x\n\n## Recap\n\nR2\n\n## My notes\n\nKeep me.\n\n## Transcript\n\nbody\n")
+    }
+
+    @Test func withoutTheTranscriptHeadingNothingIsRemoved() {
+        // The user rewrote the file, and has a recap of their own in it.
+        let own = "# My notes\n- a\n- b\ntext\n\n## Recap\n\nMine.\n\n## More\n\nlast\n"
+        let once = MeetingTranscriptWriter.insertingRecap("R", into: own)
+        #expect(once == "# My notes\n- a\n- b\n\n## Recap\n\nR\n\ntext\n\n## Recap\n\nMine.\n\n## More\n\nlast\n")
+        #expect(MeetingTranscriptWriter.insertingRecap("R", into: once) == once)
+        // Every line of the user's is still there, in order.
+        let kept = once.components(separatedBy: "\n").filter { !$0.isEmpty }
+        let before = own.components(separatedBy: "\n").filter { !$0.isEmpty }
+        var at = kept.startIndex
+        for line in before {
+            let found = kept[at...].firstIndex(of: line)
+            #expect(found != nil, "lost: \(line)")
+            at = (found ?? at) + 1
+        }
+        // A user's recap right under the header is not taken for the app's.
+        let top = "# My notes\n\n## Recap\n\nMine.\n"
+        #expect(MeetingTranscriptWriter.insertingRecap("R", into: top)
+                == "# My notes\n\n## Recap\n\nR\n\n## Recap\n\nMine.\n")
+    }
+
+    @Test func aFileWithoutTheTranscriptHeadingGetsTheRecapAfterItsHeader() {
+        #expect(MeetingTranscriptWriter.insertingRecap("R", into: "# My notes\n- a\n- b\ntext\n")
+                == "# My notes\n- a\n- b\n\n## Recap\n\nR\n\ntext\n")
+        #expect(MeetingTranscriptWriter.insertingRecap("R", into: "# My notes\n")
+                == "# My notes\n\n## Recap\n\nR\n")
+        #expect(MeetingTranscriptWriter.insertingRecap("R", into: "just text")
+                == "## Recap\n\nR\n\njust text")
+        let again = MeetingTranscriptWriter.insertingRecap("R", into: "# My notes\n")
+        #expect(MeetingTranscriptWriter.insertingRecap("R", into: again) == again)
+    }
+
+    @Test func headingsInsideARecapCannotEndItsSection() {
+        let body = MeetingTranscriptWriter.recapBody("\n# Big\n## Transcript\n### Fine\ntext\r\n")
+        #expect(body == "### Big\n### Transcript\n### Fine\ntext")
+        let md = MeetingTranscriptWriter.insertingRecap(body, into: "# T\n\n## Transcript\n\nbody\n")
+        #expect(md.components(separatedBy: "\n## Transcript").count == 2)
+        #expect(MeetingTranscriptWriter.insertingRecap(body, into: md) == md)
+    }
+
+    @Test func aBlankRecapWritesNothing() throws {
+        let w = try finishedWriter()
+        let before = try String(contentsOf: w.fileURL, encoding: .utf8)
+        #expect(try w.setRecap(" \n ").isEmpty)
+        #expect(try String(contentsOf: w.fileURL, encoding: .utf8) == before)
+        #expect(w.recap == nil)
+    }
+
+    @Test func settingTheRecapLeavesTheUsersOwnRecapNotesInTheFile() throws {
+        let w = try finishedWriter()
+        let notes = "\n## Recap\n\nMy own notes at the bottom.\n"
+        let edited = try String(contentsOf: w.fileURL, encoding: .utf8) + notes
+        try edited.write(to: w.fileURL, atomically: true, encoding: .utf8)
+        try w.setRecap(Self.recap)
+        try w.setRecap(Self.recap)
+        let md = try String(contentsOf: w.fileURL, encoding: .utf8)
+        #expect(md.hasSuffix("[00:00:30] Them: Their line.\n" + notes))
+        #expect(md.contains("## Recap\n\nThey agreed."))
+        #expect(md.components(separatedBy: "## Recap").count == 3)
+    }
+
+    @Test func recapKeepsWhatTheUserChangedInTheTranscript() throws {
+        let w = try finishedWriter()
+        let edited = try String(contentsOf: w.fileURL, encoding: .utf8)
+            .replacingOccurrences(of: "Live line.", with: "My corrected line.") + "\nMy own notes.\n"
+        try edited.write(to: w.fileURL, atomically: true, encoding: .utf8)
+        try w.setRecap(Self.recap)
+        let md = try String(contentsOf: w.fileURL, encoding: .utf8)
+        #expect(md.contains("## Recap\n\nThey agreed."))
+        #expect(md.contains("You: My corrected line."))
+        #expect(md.hasSuffix("\nMy own notes.\n"))
+    }
+
+    @Test func aRewriteAfterTheRecapKeepsIt() throws {
+        let w = try finishedWriter()
+        try w.setRecap(Self.recap)
+        w.segments = [.init(start: 1, end: 2, label: "You", text: "Refined line.")]
+        // The recap's own write does not count as an edit by the user.
+        #expect(try w.rewriteFinal(duration: 65, modelLine: "nemotron") == w.fileURL)
+        let md = try String(contentsOf: w.fileURL, encoding: .utf8)
+        #expect(md.contains("- Model: nemotron\n\n## Recap\n\nThey agreed."))
+        #expect(md.contains("- [ ] Send it\n\n## Transcript\n\n[00:00:01] You: Refined line."))
+        #expect(md.components(separatedBy: "## Recap").count == 2)
+    }
+
+    @Test func recapAlsoGoesIntoTheRefinedCopy() throws {
+        let w = try finishedWriter()
+        try "# My notes\n".write(to: w.fileURL, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)],
+                                              ofItemAtPath: w.fileURL.path)
+        w.segments = [.init(start: 1, end: 2, label: "You", text: "Refined line.")]
+        let side = try w.rewriteFinal(duration: 65, modelLine: "nemotron")
+        #expect(try w.setRecap(Self.recap) == [w.fileURL, side])
+        #expect(try String(contentsOf: w.fileURL, encoding: .utf8)
+                == "# My notes\n\n## Recap\n\n" + Self.recap + "\n")
+        #expect(try String(contentsOf: side, encoding: .utf8)
+            .contains("## Recap\n\n" + Self.recap + "\n\n## Transcript\n\n[00:00:01] You: Refined line."))
+    }
+
+    @Test func aTranscriptThatWasMovedAwayIsNotMadeAgain() throws {
+        let w = try finishedWriter()
+        try FileManager.default.removeItem(at: w.fileURL)
+        #expect(try w.setRecap(Self.recap).isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: w.fileURL.path))
+    }
+
+    @Test func recapSourceIsTheSpeechOnly() throws {
+        let w = try finishedWriter()
+        #expect(w.recapSource() == "[00:00:01] You: Live line.\n\n[00:00:30] Them: Their line.\n")
+        #expect(w.title == "Budget call")
+    }
+
     @Test func hmsFormatting() {
         #expect(MeetingTranscriptWriter.hms(4) == "00:00:04")
         #expect(MeetingTranscriptWriter.hms(3_725) == "01:02:05")
