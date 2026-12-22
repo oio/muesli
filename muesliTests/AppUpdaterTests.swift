@@ -101,7 +101,7 @@ struct AppUpdaterTests {
     @MainActor final class Scene {
         var blocker: UpdateBlocker?
         var installs = 0
-        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        var clock: TimeInterval = 1_000
         lazy var gate = RelaunchGate(now: { [unowned self] in self.clock })
         lazy var deferred = DeferredInstall(blocker: { [unowned self] in self.blocker }, gate: gate)
         func hold(_ version: String = "1.0.3") {
@@ -285,6 +285,36 @@ struct AppUpdaterTests {
         scene.clock += 1                          // no quit followed: the install is stuck
         #expect(!scene.gate.relaunchApproved)
         #expect(scene.gate.reserveStart())
+    }
+
+    /// Sparkle's quit request can come any time after the approval, also
+    /// after starts are allowed again. It never stops a meeting: it is
+    /// cancelled and muesli quits when it is idle.
+    @Test @MainActor func finding2_aLateTerminationNeverCutsAMeetingOff() {
+        let scene = Scene()
+        func answer(busy: Bool, person: Bool = false, shutdown: Bool = false) -> RelaunchGate.TerminationAnswer {
+            scene.gate.terminationAnswer(busy: busy, askedByPerson: person, systemShutdown: shutdown)
+        }
+        // No update in sight: a quit during a meeting stops and saves it, as before.
+        #expect(answer(busy: true) == .proceed)
+        scene.hold()
+        #expect(scene.deferred.installNow() == .started)
+        // The quit does not come. After the limit a meeting starts.
+        scene.clock += RelaunchGate.approvalLifetime + 1
+        #expect(scene.gate.reserveStart())
+        // Now it comes, while the start is committed, then while it records.
+        #expect(answer(busy: true) == .whenIdle)
+        scene.gate.releaseStart()
+        #expect(answer(busy: true) == .whenIdle)
+        // Also after Sparkle said the update came to nothing: a request can
+        // still be on its way.
+        scene.gate.relaunchCalledOff()
+        #expect(answer(busy: true) == .whenIdle)
+        // Idle: the quit goes through and the update is installed.
+        #expect(answer(busy: false) == .proceed)
+        // The person's own Quit and a logout are never held back.
+        #expect(answer(busy: true, person: true) == .proceed)
+        #expect(answer(busy: true, shutdown: true) == .proceed)
     }
 
     @Test @MainActor func finding2_aReservedStartCannotBeApprovedOver() {

@@ -25,10 +25,20 @@
 //  What a person typed into the file is never thrown away. The writer
 //  remembers what each file looked like after its own last write (identity,
 //  size and modification date, `FileStamp`) and looks again before the next
-//  one. A file that changed in between is the user's from then on: nothing
+//  one. The stamp is taken from the file the app itself wrote (its open
+//  descriptor, or its temp file before the rename), never from the path
+//  afterwards: whatever is at the path later and is not that file, as it
+//  was, is an edit. A file that changed is the user's from then on: nothing
 //  more is written into it, and the app's version goes into a file next to
 //  it (`transcript (recorded).md` during and at the end of the recording,
-//  `transcript (refined).md` for the refinement).
+//  `transcript (refined).md` for the refinement). Such a file is always
+//  created new (`O_EXCL`); a name that is taken gets a number
+//  (`transcript (refined 2).md`), so a file the app did not make in this
+//  run is never replaced.
+//
+//  One limit remains: a save that lands in the instant between the last
+//  look at a file and the rename over it is lost, and so is a save in
+//  place that lands while the app is writing through its own handle.
 //
 //  Layout (as in ora): every meeting has its own folder,
 //  `<meetings folder>/yyyy-MM-dd HH.mm <title>/`, holding `transcript.md`,
@@ -64,6 +74,13 @@ nonisolated final class MeetingTranscriptWriter {
         let size: Int64
         let modifiedSeconds: Int
         let modifiedNanoseconds: Int
+
+        init(_ info: stat) {
+            file = UInt64(info.st_ino)
+            size = Int64(info.st_size)
+            modifiedSeconds = Int(info.st_mtimespec.tv_sec)
+            modifiedNanoseconds = Int(info.st_mtimespec.tv_nsec)
+        }
     }
 
     /// The file already changed, or changed while the new version was being
@@ -74,6 +91,8 @@ nonisolated final class MeetingTranscriptWriter {
     struct RecapWrite: Equatable, Sendable {
         struct Failure: Equatable, Sendable {
             let url: URL
+            /// What went wrong, as it follows the file's name in the log:
+            /// "could not be written (…)", "could not be read (…)".
             let reason: String
         }
         /// These hold the recap now.
@@ -85,7 +104,8 @@ nonisolated final class MeetingTranscriptWriter {
         var conflicted: [URL] = []
         /// Moved or deleted since they were saved: not made again.
         var missing: [URL] = []
-        /// The write failed; the file is as it was.
+        /// The file is there but could not be read, or the write failed;
+        /// the file is as it was.
         var failed: [Failure] = []
 
         /// Some file that should have got the recap did not, for a reason
@@ -102,9 +122,20 @@ nonisolated final class MeetingTranscriptWriter {
             if !conflicted.isEmpty { parts.append("\(names(conflicted)) kept being saved, left alone") }
             if !missing.isEmpty { parts.append("\(names(missing)) is not where it was saved") }
             for failure in failed {
-                parts.append("\(failure.url.lastPathComponent) could not be written (\(failure.reason))")
+                parts.append("\(failure.url.lastPathComponent) \(failure.reason)")
             }
             return parts.joined(separator: "; ")
+        }
+
+        /// What the HUD says: nothing when no file got the recap, and which
+        /// files did when another one that is there did not.
+        var hudMessage: String? {
+            guard !written.isEmpty else { return nil }
+            guard occupied.isEmpty, conflicted.isEmpty, failed.isEmpty else {
+                let names = written.map(\.lastPathComponent).joined(separator: ", ")
+                return "recap added to \(names) only"
+            }
+            return "recap added ✓"
         }
     }
 
@@ -149,11 +180,17 @@ nonisolated final class MeetingTranscriptWriter {
     /// right before the last look at the file and the replacement. For
     /// tests: a save by an editor at the worst moment, or a disk error.
     var willReplace: ((URL) throws -> Void)?
+    /// Called with the file right after the app wrote it (through its
+    /// handle, by a rename, or as a new side file). For tests: an editor
+    /// that saves in that instant.
+    var didWrite: ((URL) -> Void)?
     /// How often `setRecap` reads a file again when it was saved under it.
     static let recapAttempts = 3
     /// `rewriteFinal` wrote `transcript (refined).md` (the user had edited
     /// the transcript): a recap goes into that file too.
     private var refinedCopyURL: URL?
+    /// The refined copy as the app's last write left it.
+    private var refinedStamp: FileStamp?
 
     static let recapHeading = "## Recap"
     static let transcriptHeading = "## Transcript"
@@ -192,7 +229,7 @@ nonisolated final class MeetingTranscriptWriter {
         try stub.data(using: .utf8)!.write(to: url, options: .atomic)
         handle = try FileHandle(forWritingTo: url)
         openParagraphOffset = try handle.seekToEnd()
-        liveStamp = Self.stamp(url)
+        liveStamp = Self.stamp(descriptor: handle.fileDescriptor)
     }
 
     func append(start: Double, end: Double, label: String, text: String) throws {
@@ -227,7 +264,7 @@ nonisolated final class MeetingTranscriptWriter {
         try handle.write(contentsOf: (Self.renderEntry(segment) + "\n\n").data(using: .utf8)!)
         try handle.synchronize()
         openParagraphOffset = try handle.seekToEnd()
-        liveStamp = Self.stamp(savedURL)
+        liveFileWritten()
     }
 
     /// `<meeting folder>/screenshots`. Created with the first screenshot.
@@ -264,7 +301,7 @@ nonisolated final class MeetingTranscriptWriter {
         try handle.write(contentsOf: (Self.renderEntry(segment) + "\n\n").data(using: .utf8)!)
         try handle.synchronize()
         openParagraphOffset = try handle.seekToEnd()
-        liveStamp = Self.stamp(savedURL)
+        liveFileWritten()
     }
 
     /// A meeting title as a folder name: path-hostile characters become `-`;
@@ -309,30 +346,59 @@ nonisolated final class MeetingTranscriptWriter {
     private func leaveAnEditedLiveFileAlone() throws {
         guard Self.stamp(savedURL) != liveStamp else { return }
         try? handle.close()
-        let side = recordedCopyURL()
         var md = "# \(placeholderTitle)\n\(startedLine)\n\(projectLine)\n## Transcript\n\n"
         let soFar = Self.renderParagraphs(segments.sorted { $0.start < $1.start }, mergeGap: mergeGap)
         if !soFar.isEmpty { md += soFar + "\n" }
-        try md.data(using: .utf8)!.write(to: side, options: .atomic)
-        handle = try FileHandle(forWritingTo: side)
+        let side = try createSideFile(md, kind: "recorded", orOriginal: true)
+        handle = side.handle
         openParagraphOffset = try handle.seekToEnd()
         openParagraph = nil
-        savedURL = side
-        liveStamp = Self.stamp(side)
+        savedURL = side.url
+        liveStamp = side.stamp
     }
 
-    /// Where the recording goes when the file it was going to is the user's
-    /// now: `transcript.md` again if that was moved away, else
-    /// `transcript (recorded).md`, `transcript (recorded 2).md`, …
-    private func recordedCopyURL() -> URL {
-        var candidate = fileURL
-        var number = 1
-        while FileManager.default.fileExists(atPath: candidate.path) {
-            let suffix = number == 1 ? "" : " \(number)"
-            candidate = folderURL.appendingPathComponent("transcript (recorded\(suffix)).md")
-            number += 1
+    /// The app wrote the live file through its handle. What it looks like
+    /// now is read from that handle: the path may already name another
+    /// file (an editor saved by replacement during the write), and that one
+    /// must not be taken for the app's.
+    private func liveFileWritten() {
+        didWrite?(savedURL)
+        liveStamp = Self.stamp(descriptor: handle.fileDescriptor)
+    }
+
+    /// Make a new file next to the transcript and write `md` into it:
+    /// `transcript (<kind>).md`, or with a number (`transcript (<kind> 2).md`)
+    /// when that name is taken. The file is created exclusively, so one that
+    /// is there already, whoever made it, is never written over.
+    /// With `orOriginal`, `transcript.md` itself is tried first (it is made
+    /// again when it was moved away). Returns the open handle, positioned
+    /// after `md`, and the file's stamp.
+    private func createSideFile(_ md: String, kind: String, orOriginal: Bool = false) throws
+        -> (url: URL, handle: FileHandle, stamp: FileStamp?) {
+        var candidates = orOriginal ? [fileURL] : []
+        candidates += (1...99).map { number in
+            folderURL.appendingPathComponent("transcript (\(kind)\(number == 1 ? "" : " \(number)")).md")
         }
-        return candidate
+        for url in candidates {
+            let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+            if descriptor < 0 {
+                if errno == EEXIST { continue }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
+            do {
+                try handle.write(contentsOf: md.data(using: .utf8)!)
+                try handle.synchronize()
+            } catch {
+                // Made here a moment ago: the app's own to remove.
+                try? handle.close()
+                try? FileManager.default.removeItem(at: url)
+                throw error
+            }
+            didWrite?(url)
+            return (url, handle, Self.stamp(descriptor: descriptor))
+        }
+        throw POSIXError(.EEXIST)
     }
 
     /// Close the incremental file and atomically replace it with the final
@@ -345,18 +411,18 @@ nonisolated final class MeetingTranscriptWriter {
         var inPlace = false
         if let liveStamp, Self.stamp(savedURL) == liveStamp {
             do {
-                try write(md, to: savedURL, expecting: liveStamp)
+                finalizedStamp = try write(md, to: savedURL, expecting: liveStamp)
                 inPlace = true
             } catch is WriteConflict {
                 // Saved by an editor this very moment: the user's too.
             }
         }
         if !inPlace {
-            let side = recordedCopyURL()
-            try write(md, to: side)
-            savedURL = side
+            let side = try createSideFile(md, kind: "recorded", orOriginal: true)
+            try? side.handle.close()
+            savedURL = side.url
+            finalizedStamp = side.stamp
         }
-        finalizedStamp = Self.stamp(savedURL)
         liveStamp = finalizedStamp
         if let recap { recapWritten[savedURL] = recap }
     }
@@ -364,26 +430,36 @@ nonisolated final class MeetingTranscriptWriter {
     /// Write the transcript again after `finalize`, with the segments as they
     /// are now (the Nemotron refinement replaced them). If the file was
     /// edited since `finalize` wrote it, the edit is left alone and the new
-    /// version goes to `transcript (refined).md` next to it. Returns the file
-    /// written.
+    /// version goes to a new file next to it, `transcript (refined).md`
+    /// (replaced by a later call only while it is still as the app wrote
+    /// it). Returns the file written.
     @discardableResult
     func rewriteFinal(duration: TimeInterval, modelLine: String) throws -> URL {
         let md = rendered(duration: duration, modelLine: modelLine)
         if let finalizedStamp, Self.stamp(savedURL) == finalizedStamp {
             do {
-                try write(md, to: savedURL, expecting: finalizedStamp)
-                self.finalizedStamp = Self.stamp(savedURL)
+                self.finalizedStamp = try write(md, to: savedURL, expecting: finalizedStamp)
                 if let recap { recapWritten[savedURL] = recap }
                 return savedURL
             } catch is WriteConflict {
                 // Saved by an editor this very moment: an edit like any other.
             }
         }
-        let side = folderURL.appendingPathComponent("transcript (refined).md")
-        try write(md, to: side)
-        refinedCopyURL = side
-        if let recap { recapWritten[side] = recap }
-        return side
+        if let refinedCopyURL, let refinedStamp, Self.stamp(refinedCopyURL) == refinedStamp {
+            do {
+                self.refinedStamp = try write(md, to: refinedCopyURL, expecting: refinedStamp)
+                if let recap { recapWritten[refinedCopyURL] = recap }
+                return refinedCopyURL
+            } catch is WriteConflict {
+                // The copy is the user's now as well: make another.
+            }
+        }
+        let side = try createSideFile(md, kind: "refined")
+        try? side.handle.close()
+        refinedCopyURL = side.url
+        refinedStamp = side.stamp
+        if let recap { recapWritten[side.url] = recap }
+        return side.url
     }
 
     /// `rewriteFinal` with new segments (the refinement's). They count only
@@ -454,9 +530,26 @@ nonisolated final class MeetingTranscriptWriter {
         for url in targets {
             for attempt in 1...Self.recapAttempts {
                 // A transcript the user moved or deleted is not made again.
-                guard let before = Self.stamp(url), let data = try? Data(contentsOf: url),
-                      let current = String(data: data, encoding: .utf8) else {
+                guard let before = Self.stamp(url) else {
                     result.missing.append(url)
+                    break
+                }
+                // One that is there and cannot be read is a failure, not a
+                // missing file.
+                let current: String
+                do {
+                    guard let text = String(data: try Data(contentsOf: url), encoding: .utf8) else {
+                        result.failed.append(.init(url: url, reason: "could not be read (not UTF-8 text)"))
+                        break
+                    }
+                    current = text
+                } catch {
+                    if Self.stamp(url) == nil {
+                        result.missing.append(url)
+                    } else {
+                        result.failed.append(.init(
+                            url: url, reason: "could not be read (\(error.localizedDescription))"))
+                    }
                     break
                 }
                 guard let updated = Self.insertingRecap(body, into: current,
@@ -466,11 +559,10 @@ nonisolated final class MeetingTranscriptWriter {
                 }
                 do {
                     if updated != current {
-                        try write(updated, to: url, expecting: before)
+                        let after = try write(updated, to: url, expecting: before)
                         // The recap's own write is not an edit by the user.
-                        if url == savedURL, finalizedStamp == before {
-                            finalizedStamp = Self.stamp(url)
-                        }
+                        if url == savedURL, finalizedStamp == before { finalizedStamp = after }
+                        if url == refinedCopyURL, refinedStamp == before { refinedStamp = after }
                     }
                     recapWritten[url] = body
                     result.written.append(url)
@@ -478,7 +570,8 @@ nonisolated final class MeetingTranscriptWriter {
                 } catch is WriteConflict {
                     if attempt == Self.recapAttempts { result.conflicted.append(url) }
                 } catch {
-                    result.failed.append(.init(url: url, reason: error.localizedDescription))
+                    result.failed.append(.init(
+                        url: url, reason: "could not be written (\(error.localizedDescription))"))
                     break
                 }
             }
@@ -564,34 +657,46 @@ nonisolated final class MeetingTranscriptWriter {
         return out.joined(separator: "\n")
     }
 
-    /// Replace `url` with `md` through a temp file. With `expecting`, the
-    /// file must still be what it was then; if it is not, nothing is
-    /// replaced and `WriteConflict` is thrown. The look is the last thing
-    /// before the replacement, after the new version is on disk.
-    private func write(_ md: String, to url: URL, expecting: FileStamp? = nil) throws {
+    /// Replace `url` with `md` through a temp file and a rename. The file
+    /// must still be what it was at `expecting`; if it is not (also when
+    /// it is gone), nothing is replaced and `WriteConflict` is thrown. The
+    /// look is the last thing before the rename, after the new version is
+    /// on disk. Returns the stamp of what is at `url` now, taken from the
+    /// temp file before the rename (a rename keeps identity, size and
+    /// modification date), so a save by an editor right after the rename
+    /// cannot be mistaken for the app's own version.
+    @discardableResult
+    private func write(_ md: String, to url: URL, expecting: FileStamp) throws -> FileStamp {
         let tmp = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).tmp")
         try md.data(using: .utf8)!.write(to: tmp, options: .atomic)
         do {
+            guard let written = Self.stamp(tmp) else { throw CocoaError(.fileNoSuchFile) }
             try willReplace?(url)
-            if let expecting, Self.stamp(url) != expecting { throw WriteConflict() }
-            if FileManager.default.fileExists(atPath: url.path) {
-                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-            } else {
-                try FileManager.default.moveItem(at: tmp, to: url)
+            if Self.stamp(url) != expecting { throw WriteConflict() }
+            if rename(tmp.path, url.path) != 0 {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
+            didWrite?(url)
+            return written
         } catch {
             try? FileManager.default.removeItem(at: tmp)
             throw error
         }
     }
 
+    /// What is at this path now (the link itself, not what it points to).
     private static func stamp(_ url: URL) -> FileStamp? {
         var info = stat()
         guard lstat(url.path, &info) == 0 else { return nil }
-        return FileStamp(file: UInt64(info.st_ino), size: Int64(info.st_size),
-                         modifiedSeconds: Int(info.st_mtimespec.tv_sec),
-                         modifiedNanoseconds: Int(info.st_mtimespec.tv_nsec))
+        return FileStamp(info)
+    }
+
+    /// The file behind an open descriptor, wherever its path is now.
+    private static func stamp(descriptor: Int32) -> FileStamp? {
+        var info = stat()
+        guard fstat(descriptor, &info) == 0 else { return nil }
+        return FileStamp(info)
     }
 
     func cancel() {
@@ -631,7 +736,7 @@ nonisolated final class MeetingTranscriptWriter {
         try handle.write(contentsOf: para.data(using: .utf8)!)
         try handle.truncate(atOffset: openParagraphOffset + UInt64(para.utf8.count))
         try handle.synchronize()
-        liveStamp = Self.stamp(savedURL)
+        liveFileWritten()
     }
 
     private static func renderParagraphs(_ sorted: [Segment], mergeGap: Double) -> String {

@@ -818,9 +818,11 @@ final class MeetingSession {
             } else {
                 log.info("Recap made in \(seconds)s: \(result.summary, privacy: .public)")
             }
-            guard !result.written.isEmpty else { return }
+            guard let message = result.hudMessage else { return }
             // Not over a refinement's progress line of a later meeting.
-            if refineShowing == nil { showRefineHUD("recap added ✓", autoHide: true, delay: 2) }
+            if refineShowing == nil {
+                showRefineHUD(message, autoHide: true, delay: result.hasFailures ? 5 : 2)
+            }
         } catch RecapError.nothingToRecap {
             log.info("No recap: too little was said")
         } catch {

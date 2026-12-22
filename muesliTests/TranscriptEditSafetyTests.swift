@@ -260,11 +260,14 @@ struct TranscriptEditSafetyTests {
         // The log line names both, and does not claim nothing changed.
         #expect(result.summary.hasPrefix("recap written to transcript.md; transcript (refined).md could not be written ("))
         #expect(!result.summary.contains("left as it is"))
+        // The HUD does not claim more than happened.
+        #expect(result.hudMessage == "recap added to transcript.md only")
         // Once the disk takes it, the copy gets the same recap.
         try FileManager.default.removeItem(at: tmp)
         let again = w.setRecap(Self.recap)
         #expect(again.written == [w.fileURL, side])
         #expect(!again.hasFailures)
+        #expect(again.hudMessage == "recap added ✓")
         #expect(try read(side).contains("## Recap\n\nThey agreed."))
     }
 
@@ -296,5 +299,154 @@ struct TranscriptEditSafetyTests {
         #expect(Write(conflicted: [a]).summary == "no recap written; transcript.md kept being saved, left alone")
         #expect(!Write(written: [b], occupied: [a]).hasFailures)
         #expect(Write(written: [a], failed: [.init(url: b, reason: "disk full")]).hasFailures)
+    }
+
+    @Test func finding8_theHUDSaysWhenOnlySomeFilesGotTheRecap() {
+        let a = URL(fileURLWithPath: "/m/transcript.md")
+        let b = URL(fileURLWithPath: "/m/transcript (refined).md")
+        typealias Write = MeetingTranscriptWriter.RecapWrite
+        #expect(Write(written: [a, b]).hudMessage == "recap added ✓")
+        #expect(Write(written: [a], missing: [b]).hudMessage == "recap added ✓")
+        #expect(Write(written: [b], occupied: [a]).hudMessage == "recap added to transcript (refined).md only")
+        #expect(Write(written: [a], conflicted: [b]).hudMessage == "recap added to transcript.md only")
+        #expect(Write(occupied: [a]).hudMessage == nil)
+        #expect(Write().hudMessage == nil)
+    }
+
+    /// Review of oio #21, point 7.
+    @Test func finding8_aFileThatCannotBeReadIsAFailureNotAMissingFile() throws {
+        let w = try finishedWriter()
+        let bytes = Data([0x23, 0x20, 0xFF, 0xFE, 0x0A])      // not UTF-8
+        try bytes.write(to: w.fileURL)
+        let result = w.setRecap(Self.recap)
+        #expect(result.missing.isEmpty)
+        #expect(result.failed.map(\.url) == [w.fileURL])
+        #expect(result.hasFailures)
+        #expect(result.summary == "no recap written; transcript.md could not be read (not UTF-8 text)")
+        #expect(try Data(contentsOf: w.fileURL) == bytes)
+    }
+
+    // MARK: Review of oio #21, point 2: the app's stamp is of the file it wrote
+
+    @Test func finding3_aReplacementDuringTheAppsOwnWriteIsAnEdit() throws {
+        let w = try liveWriter()
+        try w.append(start: 1, end: 2, label: "You", text: "First line.")
+        let url = w.fileURL
+        var edited: String?
+        // The editor saves by replacement while the app is writing through
+        // its handle: the path names the editor's file before the app looks.
+        w.didWrite = { written in
+            guard written == url, edited == nil else { return }
+            edited = "# Budget call\n\nMy notes, saved during the app's write.\n"
+            try? edited?.write(to: url, atomically: true, encoding: .utf8)
+        }
+        try w.append(start: 3, end: 4, label: "You", text: "Second line.")
+        try w.append(start: 10, end: 12, label: "Them", text: "Third line.")
+        try w.finalize(duration: 65, modelLine: "m")
+        #expect(edited != nil)
+        #expect(try read(url) == edited)
+        let final = try read(recordedCopy(of: w))
+        #expect(final.contains("[00:00:01] You: First line. Second line."))
+        #expect(final.contains("[00:00:10] Them: Third line."))
+    }
+
+    @Test func finding3_aReplacementRightAfterTheFinalWriteIsAnEdit() throws {
+        let w = try liveWriter()
+        try w.append(start: 1, end: 2, label: "You", text: "Live line.")
+        let url = w.fileURL
+        let edited = "# Budget call\n\nMy notes, saved right after the meeting.\n"
+        var saves = 0
+        w.didWrite = { written in
+            guard written == url, saves == 0 else { return }
+            saves += 1
+            try? edited.write(to: url, atomically: true, encoding: .utf8)
+        }
+        try w.finalize(duration: 65, modelLine: "m")
+        w.didWrite = nil
+        #expect(saves == 1)
+        let side = try w.rewriteFinal(duration: 65, modelLine: "nemotron",
+                                      segments: [.init(start: 1, end: 2, label: "You", text: "Refined line.")])
+        #expect(side.lastPathComponent == "transcript (refined).md")
+        #expect(try read(url) == edited)
+    }
+
+    @Test func finding4_aReplacementRightAfterTheRecapWriteIsAnEdit() throws {
+        let w = try finishedWriter()
+        let url = w.fileURL
+        var edited: String?
+        w.didWrite = { written in
+            guard written == url, edited == nil else { return }
+            edited = (try? String(contentsOf: url, encoding: .utf8)).map { $0 + "\nMy note.\n" }
+            try? edited?.write(to: url, atomically: true, encoding: .utf8)
+        }
+        #expect(w.setRecap(Self.recap).written == [url])
+        let side = try w.rewriteFinal(duration: 65, modelLine: "nemotron",
+                                      segments: [.init(start: 1, end: 2, label: "You", text: "Refined line.")])
+        #expect(side.lastPathComponent == "transcript (refined).md")
+        #expect(try read(url) == edited)
+    }
+
+    // MARK: Review of oio #21, point 3: a side file never replaces a file that is there
+
+    @Test func finding3_aRefinedNameThatIsTakenIsNeverWrittenOver() throws {
+        let w = try finishedWriter()
+        // The person renames the saved transcript to the very name the
+        // refinement would use, and adds notes.
+        let taken = w.folderURL.appendingPathComponent("transcript (refined).md")
+        try FileManager.default.moveItem(at: w.fileURL, to: taken)
+        try appendInPlace("\nMy personal notes.\n", to: taken)
+        let personal = try read(taken)
+        let refined: [MeetingTranscriptWriter.Segment] = [.init(start: 1, end: 2, label: "You", text: "Refined line.")]
+        let side = try w.rewriteFinal(duration: 65, modelLine: "nemotron", segments: refined)
+        #expect(side.lastPathComponent == "transcript (refined 2).md")
+        #expect(try read(taken) == personal)
+        #expect(try read(side).contains("Refined line."))
+        #expect(!FileManager.default.fileExists(atPath: w.fileURL.path))
+        // The recap goes into the app's copy and leaves the person's file alone.
+        #expect(w.setRecap(Self.recap).written == [side])
+        #expect(try read(taken) == personal)
+        // A second rewrite replaces the copy the app made, and makes no third file.
+        #expect(try w.rewriteFinal(duration: 65, modelLine: "nemotron", segments: refined) == side)
+        // Unless the person has edited that one too.
+        try appendInPlace("Mine as well.\n", to: side)
+        let third = try w.rewriteFinal(duration: 65, modelLine: "nemotron", segments: refined)
+        #expect(third.lastPathComponent == "transcript (refined 3).md")
+        #expect(try read(side).hasSuffix("Mine as well.\n"))
+    }
+
+    @Test func finding3_aRecordedNameThatIsTakenIsNeverWrittenOver() throws {
+        let w = try liveWriter()
+        try w.append(start: 1, end: 2, label: "You", text: "First line.")
+        let taken = recordedCopy(of: w)
+        try saveByReplacement("My own file with this name.\n", to: taken)
+        try appendInPlace("My note.\n", to: w.fileURL)
+        let edited = try read(w.fileURL)
+        try w.append(start: 10, end: 12, label: "Them", text: "Second line.")
+        try w.finalize(duration: 65, modelLine: "m")
+        #expect(try read(taken) == "My own file with this name.\n")
+        #expect(try read(w.fileURL) == edited)
+        #expect(w.savedURL.lastPathComponent == "transcript (recorded 2).md")
+        #expect(try read(w.savedURL).contains("[00:00:10] Them: Second line."))
+    }
+
+    @Test func finding3_aRecordedCopyIsRefinedAndRecappedInPlace() throws {
+        let w = try liveWriter()
+        try w.append(start: 1, end: 2, label: "You", text: "Live line.")
+        try appendInPlace("My note.\n", to: w.fileURL)
+        let edited = try read(w.fileURL)
+        try w.finalize(duration: 65, modelLine: "m")
+        let recorded = recordedCopy(of: w)
+        #expect(w.savedURL == recorded)
+        let written = try w.rewriteFinal(duration: 65, modelLine: "nemotron",
+                                         segments: [.init(start: 1, end: 2, label: "You", text: "Refined line.")])
+        #expect(written == recorded)
+        #expect(w.setRecap(Self.recap).written == [w.fileURL, recorded])
+        #expect(try read(recorded).contains("## Recap\n\nThey agreed."))
+        #expect(try read(recorded).contains("[00:00:01] You: Refined line."))
+        // The edited original keeps every line of the person's; the recap is added above the transcript.
+        #expect(try read(w.fileURL).hasSuffix("[00:00:01] You: Live line.\n\nMy note.\n"))
+        #expect(try read(w.fileURL).replacingOccurrences(of: "## Recap\n\n" + Self.recap + "\n\n", with: "") == edited)
+        let names = try FileManager.default.contentsOfDirectory(atPath: w.folderURL.path).sorted()
+        #expect(names == ["transcript (recorded).md", "transcript.md"])
     }
 }

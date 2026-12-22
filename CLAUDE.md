@@ -151,9 +151,18 @@ scheduled check has found one; greyed out when the build has no updater), **Quit
   not hold that one back). Letting an install go is the approval (`DeferredInstall.start`, a
   `shouldPostponeRelaunchForUpdate` that returns false, `willInstallUpdate`): from then on Start only
   shows "updating muesli…", because Sparkle asks the app to quit some time later and does not ask its
-  delegate again when it resumes a postponed install. The approval ends when Sparkle reports an error
-  (`didAbortWithError`), when the relaunch is postponed after all, or after `approvalLifetime` (120 s)
-  without a quit, so a stuck install cannot refuse meetings for good. After the relaunch,
+  delegate again when it resumes a postponed install. Refusing starts ends when Sparkle reports an error
+  (`didAbortWithError`), when the relaunch is postponed after all, or after `approvalLifetime` (120 s on
+  the system's uptime) without a quit, so a stuck install cannot refuse meetings for good.
+- **An update's quit never cuts anything off, however late it arrives.** That limit is not the safety;
+  `RelaunchGate.terminationAnswer` is. Once a relaunch was approved in this run (`relaunchEverApproved`,
+  never cleared), a quit that finds muesli busy (anything in `UpdatePolicy.blocker` but Settings) and is
+  neither Quit from muesli's menu nor a logout, restart or shutdown (those quit events carry
+  `kAEQuitReason`) is answered `.terminateCancel` in `applicationShouldTerminate`, and
+  `quitForUpdateWhenIdle` quits muesli once it is idle. Sparkle's installer sends an Apple quit event
+  for exactly this reason and then waits for the app to exit without a time limit
+  (`InstallerProgressAppController.sendTerminationSignal`, `AppInstaller` `listenForTerminationWithCompletion`),
+  so the update is installed and muesli relaunched at that later quit. After the relaunch,
   `noteLaunch` compares `CFBundleShortVersionString` with `lastLaunchedVersion` and shows
   "muesli has been updated!" once (test pairs must differ in the short version, not only the build).
 - muesli has no Dock icon, so Sparkle's window for a scheduled find can open behind other windows.
@@ -496,8 +505,16 @@ therefore 3 to 30 s (a final flushed chunk can be shorter), far inside the gatew
   written at once and never merges into a paragraph. Removing a marker changes only the in-memory list; finalize rewrites the file.
 - **What a person typed into a transcript is never thrown away.** The writer remembers what a file
   looked like after its own last write (`FileStamp`: inode, size, modification time) and looks again
-  before the next one, the last time right before a temp file replaces it (`write(_:to:expecting:)`).
-  A file that changed is the user's from then on and gets nothing more from the recording.
+  before the next one, the last time right before a temp file replaces it (`write(_:to:expecting:)`,
+  a POSIX `rename`). The stamp is always of the file the app wrote: `fstat` on its open handle for the
+  live file, the temp file before the rename for a replacement, the new descriptor for a side file.
+  It is never read back from the path, where an editor's replacement could be taken for the app's own
+  version. A file that changed is the user's from then on and gets nothing more from the recording.
+- Side files (`transcript (recorded).md`, `transcript (refined).md`) are created with `O_EXCL`
+  (`createSideFile`); a name that is taken gets a number (`transcript (refined 2).md`). A side file is
+  replaced later only if the app made it in this run and it is still as the app left it.
+- Limit that remains: a save landing between the last look and the rename, or an in-place save while
+  the app writes through its handle, is lost. Closing it needs the editor's cooperation.
 - Editing `transcript.md` while the meeting is recorded (a save by replacement or in place) moves the
   recording to `transcript (recorded).md` next to it (`transcript (recorded 2).md` if that one is edited
   too): it starts with everything so far and is appended to like the original, so a crash still leaves
@@ -526,7 +543,8 @@ therefore 3 to 30 s (a final flushed chunk can be shorter), far inside the gatew
   The writer remembers the recap, so a later `rewriteFinal` keeps it, and the recap's own write does
   not count as an edit by the user.
 - `setRecap` returns a `RecapWrite`: per file `written`, `occupied`, `conflicted`, `missing` or
-  `failed`. One file failing does not stop the others, and `summary` is the log line.
+  `failed` (a write error, or a file that is there but cannot be read). One file failing does not
+  stop the others; `summary` is the log line and `hudMessage` the HUD's.
 - A new kind of timestamped entry is one more `Segment.Kind` case plus one more branch in `renderEntry`.
   The screenshot entry was added that way (next section).
 
@@ -653,7 +671,8 @@ no model and no prompt. There are no talk-time statistics, on purpose.
 - **No recap made leaves the transcript as it is**: one log line (category `Meeting`), nothing on
   screen. A gateway without a recap service answers 404, which is such a failure. When a recap was
   made, the log line says which file got it and which did not (an error line if a write failed);
-  `recap added ✓` shows for a moment when at least one file has it.
+  the HUD shows `recap added ✓`, or `recap added to <files> only` when another file that is there
+  did not get it.
 - **Quit and updates.** `isRecapping` holds an update back like `isRefining` (`UpdateBlocker.recapping`),
   and `abandonRefinements()` gives recaps up too. A recap is not picked up again after a relaunch.
 
@@ -750,7 +769,9 @@ those areas, test with a signed installed build and check what applies:
 - Updating: an older installed release finds the new one (**Check for Updates…**, and by itself within
   6 hours), installs it and relaunches; the macOS permissions are still granted afterwards; no update
   window during a meeting; "Install and Relaunch" pressed during a meeting saves the meeting first;
-  Start pressed right after "Restart to Update" shows "updating muesli…" and records nothing.
+  Start pressed right after "Restart to Update" shows "updating muesli…" and records nothing; a quit
+  request sent while a meeting records after an approved relaunch (`osascript -e 'quit app "muesli"'`
+  stands in for a late installer) leaves the meeting running and muesli quits after it.
 - Gateway failures: a wrong key (401 halt, then fixing it in Settings), the gateway unreachable for a
   while (markers, then recovery at finalize), unreachable until the end (markers stay, audio kept).
 - `kill -9` during a meeting: the markdown and the WAV must be usable.

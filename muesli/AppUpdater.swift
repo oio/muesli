@@ -126,19 +126,38 @@ enum UpdateBlocker: Equatable {
 /// app has quit or the install has failed.
 ///
 /// Sparkle asks the app to quit some time after the approval, through its
-/// installer, and does not always say when an install came to nothing. So an
-/// approval that is not followed by a quit within `approvalLifetime` counts
-/// as failed: without that, one stuck install would refuse every meeting
-/// until someone quits muesli by hand.
+/// installer (an Apple quit event, which the app may cancel; the installer
+/// then waits, without a time limit, until the app has quit). It does not
+/// always say when an install came to nothing. So refusing starts has a
+/// limit, `approvalLifetime` on a monotonic clock: one stuck install must
+/// not refuse every meeting until someone quits muesli by hand.
+///
+/// That limit is a courtesy, not the safety. What keeps a meeting from
+/// being cut off, whenever the quit arrives, is `terminationAnswer`: once a
+/// relaunch was approved in this run, a quit that nobody at this Mac chose
+/// and that finds muesli busy is cancelled, and the app quits by itself
+/// when it is idle (the installer is still waiting and relaunches it).
 @MainActor
 final class RelaunchGate {
     static let approvalLifetime: TimeInterval = 120
 
-    private let now: () -> Date
-    private var startsReserved = 0
-    private var approvedAt: Date?
+    enum TerminationAnswer: Equatable {
+        /// Go on as for any quit (a meeting is stopped and saved first).
+        case proceed
+        /// Cancel this quit; quit when muesli is idle.
+        case whenIdle
+    }
 
-    init(now: @escaping () -> Date = Date.init) {
+    /// Seconds on a clock that only goes forward (the system's uptime).
+    private let now: () -> TimeInterval
+    private var startsReserved = 0
+    private var approvedAt: TimeInterval?
+    /// A relaunch was approved at some point in this run. Never cleared: a
+    /// quit request of Sparkle's installer can still be on its way after
+    /// the approval ran out or was called off.
+    private(set) var relaunchEverApproved = false
+
+    init(now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime }) {
         self.now = now
     }
 
@@ -148,7 +167,7 @@ final class RelaunchGate {
     /// The app is about to be asked to quit for an update.
     var relaunchApproved: Bool {
         guard let approvedAt else { return false }
-        return now().timeIntervalSince(approvedAt) < Self.approvalLifetime
+        return now() - approvedAt < Self.approvalLifetime
     }
 
     /// Call synchronously when the person commits the start. False when the
@@ -171,7 +190,19 @@ final class RelaunchGate {
     func approveRelaunch() -> Bool {
         guard !startReserved else { return false }
         approvedAt = now()
+        relaunchEverApproved = true
         return true
+    }
+
+    /// The app is asked to quit. `busy`: a meeting is starting, recording or
+    /// being finalized, the start prompt is open, or a refinement or recap
+    /// is running. `askedByPerson`: Quit in muesli's menu. `systemShutdown`:
+    /// the quit comes with a logout, restart or shutdown. Those two go on
+    /// as always. Any other quit after an approved relaunch is the update's
+    /// (or cannot be told from it) and must not cut anything off, however
+    /// late it arrives.
+    func terminationAnswer(busy: Bool, askedByPerson: Bool, systemShutdown: Bool) -> TerminationAnswer {
+        busy && relaunchEverApproved && !askedByPerson && !systemShutdown ? .whenIdle : .proceed
     }
 
     /// The install failed or was postponed after all: starts are fine again.

@@ -4,6 +4,7 @@
 //
 
 import AppKit
+import CoreServices
 import SwiftUI
 import os
 
@@ -22,6 +23,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private let updateItem = NSMenuItem(title: "Check for Updates…",
                                         action: #selector(checkForUpdates), keyEquivalent: "")
     private var terminationPending = false
+    /// Quit was chosen in muesli's menu.
+    private var quitChosen = false
+    /// An update's quit found muesli busy and was cancelled: muesli quits by
+    /// itself when it is idle.
+    private var quitWhenIdle = false
     private let meetingItem = NSMenuItem(title: "Start Meeting Recording",
                                          action: #selector(toggleMeeting), keyEquivalent: "")
     /// Visible only while a meeting is recording with its HUD minimized.
@@ -221,8 +227,47 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         NSWorkspace.shared.open(url)
     }
 
+    /// Busy in the sense of an update: anything a relaunch would interrupt
+    /// other than an open Settings window.
+    private var busyForUpdate: Bool {
+        updateBlocker.map { $0 != .windowOpen } ?? false
+    }
+
+    /// The quit event that is being handled comes with a logout, restart or
+    /// shutdown (those carry a reason; a plain quit request does not).
+    private var quitIsSystemShutdown: Bool {
+        let reason = NSAppleEventManager.shared().currentAppleEvent?
+            .attributeDescriptor(forKeyword: AEKeyword(kAEQuitReason))
+        return (reason?.enumCodeValue ?? 0) != 0
+    }
+
+    /// An update's quit arrived while muesli is busy (it can be late: Sparkle
+    /// asks through its installer, some time after the relaunch was let go).
+    /// Nothing is cut off: the quit was cancelled, the installer keeps
+    /// waiting for muesli to quit, and muesli does so when it is idle.
+    private func quitForUpdateWhenIdle() {
+        guard !quitWhenIdle else { return }
+        quitWhenIdle = true
+        log.info("update: quit request while busy; muesli quits when it is idle")
+        Task {
+            while busyForUpdate {
+                try? await Task.sleep(for: .seconds(2))
+            }
+            // Same turn of the main actor as the check: nothing can start
+            // in between.
+            quitWhenIdle = false
+            NSApp.terminate(nil)
+        }
+    }
+
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
-        guard model != nil, model.meeting.isActive || model.meeting.isRefining || model.meeting.isRecapping
+        guard model != nil else { return .terminateNow }
+        if relaunchGate.terminationAnswer(busy: busyForUpdate, askedByPerson: quitChosen,
+                                          systemShutdown: quitIsSystemShutdown) == .whenIdle {
+            quitForUpdateWhenIdle()
+            return .terminateCancel
+        }
+        guard model.meeting.isActive || model.meeting.isRefining || model.meeting.isRecapping
         else { return .terminateNow }
         guard !terminationPending else { return .terminateLater }
         terminationPending = true
@@ -248,7 +293,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
         settingsWindow = nil
     }
 
-    @objc func quit() { NSApp.terminate(nil) }
+    @objc func quit() {
+        quitChosen = true
+        NSApp.terminate(nil)
+    }
 }
 
 @MainActor
