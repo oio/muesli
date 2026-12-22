@@ -157,9 +157,11 @@ scheduled check has found one; greyed out when the build has no updater), **Quit
 - **An update's quit never cuts anything off, however late it arrives.** That limit is not the safety;
   `RelaunchGate.terminationAnswer` is. Once a relaunch was approved in this run (`relaunchEverApproved`,
   never cleared), a quit that finds muesli busy (anything in `UpdatePolicy.blocker` but Settings) and is
-  neither Quit from muesli's menu nor a logout, restart or shutdown (those quit events carry
-  `kAEQuitReason`) is answered `.terminateCancel` in `applicationShouldTerminate`, and
-  `quitForUpdateWhenIdle` quits muesli once it is idle. Sparkle's installer sends an Apple quit event
+  neither Quit from muesli's menu nor a logout, restart or shutdown is answered `.terminateCancel` in
+  `applicationShouldTerminate`, and `UpdateQuitDeferral` quits muesli once it is idle. A logout,
+  restart or shutdown is recognised by `UpdatePolicy.isSystemShutdown(quitEvent:)`: the quit event's
+  `kAEQuitReason` (a parameter per `AERegistry.h`; read as an attribute too) is one of the six
+  documented codes. Sparkle's installer sends an Apple quit event
   for exactly this reason and then waits for the app to exit without a time limit
   (`InstallerProgressAppController.sendTerminationSignal`, `AppInstaller` `listenForTerminationWithCompletion`),
   so the update is installed and muesli relaunched at that later quit. After the relaunch,
@@ -510,9 +512,14 @@ therefore 3 to 30 s (a final flushed chunk can be shorter), far inside the gatew
   live file, the temp file before the rename for a replacement, the new descriptor for a side file.
   It is never read back from the path, where an editor's replacement could be taken for the app's own
   version. A file that changed is the user's from then on and gets nothing more from the recording.
-- Side files (`transcript (recorded).md`, `transcript (refined).md`) are created with `O_EXCL`
-  (`createSideFile`); a name that is taken gets a number (`transcript (refined 2).md`). A side file is
-  replaced later only if the app made it in this run and it is still as the app left it.
+- `transcript.md` itself and the side files (`transcript (recorded).md`, `transcript (refined).md`) are
+  created with `O_EXCL` (`createExclusive`) and written through the descriptor that created them; the
+  app never opens a transcript by name. A name that is taken gets a number
+  (`transcript (refined 2).md`). A side file is replaced later only if the app made it in this run and
+  it is still as the app left it, and one whose first write fails is removed only while its name
+  still stands for the file the app made. Side files get the permissions of `transcript.md`.
+- A replacement keeps the destination's permissions, extended attributes (Finder tags) and access
+  list: they are put on the temp file before the rename.
 - Limit that remains: a save landing between the last look and the rename, or an in-place save while
   the app writes through its handle, is lost. Closing it needs the editor's cooperation.
 - Editing `transcript.md` while the meeting is recorded (a save by replacement or in place) moves the
@@ -543,7 +550,8 @@ therefore 3 to 30 s (a final flushed chunk can be shorter), far inside the gatew
   The writer remembers the recap, so a later `rewriteFinal` keeps it, and the recap's own write does
   not count as an edit by the user.
 - `setRecap` returns a `RecapWrite`: per file `written`, `occupied`, `conflicted`, `missing` or
-  `failed` (a write error, or a file that is there but cannot be read). One file failing does not
+  `failed` (a write error, or a file that is there but cannot be read or looked at; only `ENOENT`
+  is `missing`). One file failing does not
   stop the others; `summary` is the log line and `hudMessage` the HUD's.
 - A new kind of timestamped entry is one more `Segment.Kind` case plus one more branch in `renderEntry`.
   The screenshot entry was added that way (next section).
@@ -671,8 +679,8 @@ no model and no prompt. There are no talk-time statistics, on purpose.
 - **No recap made leaves the transcript as it is**: one log line (category `Meeting`), nothing on
   screen. A gateway without a recap service answers 404, which is such a failure. When a recap was
   made, the log line says which file got it and which did not (an error line if a write failed);
-  the HUD shows `recap added ✓`, or `recap added to <files> only` when another file that is there
-  did not get it.
+  the HUD shows `recap added ✓`, or `partial recap: 1 of 2 files` when another file that is there
+  did not get it (the difference first: the HUD cuts a long line at its end).
 - **Quit and updates.** `isRecapping` holds an update back like `isRefining` (`UpdateBlocker.recapping`),
   and `abandonRefinements()` gives recaps up too. A recap is not picked up again after a relaunch.
 

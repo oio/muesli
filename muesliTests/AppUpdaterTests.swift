@@ -3,6 +3,7 @@
 //  muesliTests
 //
 
+import CoreServices
 import Foundation
 import Testing
 @testable import muesli
@@ -315,6 +316,93 @@ struct AppUpdaterTests {
         // The person's own Quit and a logout are never held back.
         #expect(answer(busy: true, person: true) == .proceed)
         #expect(answer(busy: true, shutdown: true) == .proceed)
+    }
+
+    // Review of oio #21, round 2, points 1 and 7.
+
+    private func quitEvent(reason: Int? = nil, asAttribute: Bool = false) -> NSAppleEventDescriptor {
+        let event = NSAppleEventDescriptor(eventClass: AEEventClass(kCoreEventClass),
+                                           eventID: AEEventID(kAEQuitApplication),
+                                           targetDescriptor: nil,
+                                           returnID: AEReturnID(kAutoGenerateReturnID),
+                                           transactionID: AETransactionID(kAnyTransactionID))
+        if let reason {
+            let descriptor = NSAppleEventDescriptor(enumCode: OSType(reason))
+            if asAttribute {
+                event.setAttribute(descriptor, forKeyword: AEKeyword(kAEQuitReason))
+            } else {
+                event.setParam(descriptor, forKeyword: AEKeyword(kAEQuitReason))
+            }
+        }
+        return event
+    }
+
+    @Test func finding2_aLogoutRestartOrShutdownIsToldFromAPlainQuit() {
+        // What Sparkle's installer (or AppleScript) sends: no reason.
+        #expect(!UpdatePolicy.isSystemShutdown(quitEvent: quitEvent()))
+        #expect(!UpdatePolicy.isSystemShutdown(quitEvent: nil))
+        // The reason is a parameter of the event (AERegistry.h).
+        for reason in [kAELogOut, kAEReallyLogOut, kAEShowRestartDialog, kAERestart,
+                       kAEShowShutdownDialog, kAEShutDown] {
+            #expect(UpdatePolicy.isSystemShutdown(quitEvent: quitEvent(reason: Int(reason))))
+            #expect(UpdatePolicy.isSystemShutdown(quitEvent: quitEvent(reason: Int(reason), asAttribute: true)))
+        }
+        // A reason nobody documented is not taken for a shutdown.
+        #expect(!UpdatePolicy.isSystemShutdown(quitEvent: quitEvent(reason: 0x3F3F3F3F)))
+    }
+
+    @MainActor final class QuitScene {
+        let gate = RelaunchGate(now: { 1_000 })
+        var busy = true
+        var quits = 0
+        var waits = 0
+        /// The meeting ends after this many looks.
+        var idleAfterWaits = 3
+        lazy var deferral = UpdateQuitDeferral(
+            gate: gate,
+            busy: { [weak self] in self?.busy ?? false },
+            quit: { [weak self] in self?.quits += 1 },
+            wait: { [weak self] in
+                if let self {
+                    self.waits += 1
+                    if self.waits >= self.idleAfterWaits { self.busy = false }
+                }
+                await Task.yield()
+            })
+    }
+
+    @Test @MainActor func finding2_anUpdatesQuitDuringAMeetingIsCancelledAndDoneWhenIdle() async {
+        let scene = QuitScene()
+        // No update was ever let go: a quit request is a quit.
+        #expect(!scene.deferral.shouldCancel(askedByPerson: false, quitEvent: quitEvent()))
+        #expect(scene.deferral.waiting == nil)
+        #expect(scene.gate.approveRelaunch())
+        // The update's quit arrives during the meeting, and again.
+        #expect(scene.deferral.shouldCancel(askedByPerson: false, quitEvent: quitEvent()))
+        let waiting = scene.deferral.waiting
+        #expect(waiting != nil)
+        #expect(scene.deferral.shouldCancel(askedByPerson: false, quitEvent: quitEvent()))
+        #expect(scene.deferral.waiting == waiting)      // one wait, not two
+        #expect(scene.quits == 0)
+        await waiting?.value
+        // The meeting ended: muesli quit once, by itself.
+        #expect(scene.waits == 3)
+        #expect(scene.quits == 1)
+        #expect(scene.deferral.waiting == nil)
+        // That quit finds muesli idle and goes through.
+        #expect(!scene.deferral.shouldCancel(askedByPerson: false, quitEvent: quitEvent()))
+    }
+
+    @Test @MainActor func finding2_aLogoutOrTheMenusQuitDuringAMeetingIsNeverCancelled() {
+        let scene = QuitScene()
+        #expect(scene.gate.approveRelaunch())
+        #expect(!scene.deferral.shouldCancel(askedByPerson: false,
+                                             quitEvent: quitEvent(reason: Int(kAEReallyLogOut))))
+        #expect(!scene.deferral.shouldCancel(askedByPerson: false,
+                                             quitEvent: quitEvent(reason: Int(kAEShutDown), asAttribute: true)))
+        #expect(!scene.deferral.shouldCancel(askedByPerson: true, quitEvent: quitEvent()))
+        #expect(scene.deferral.waiting == nil)
+        #expect(scene.quits == 0)
     }
 
     @Test @MainActor func finding2_aReservedStartCannotBeApprovedOver() {

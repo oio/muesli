@@ -131,11 +131,12 @@ nonisolated final class MeetingTranscriptWriter {
         /// files did when another one that is there did not.
         var hudMessage: String? {
             guard !written.isEmpty else { return nil }
-            guard occupied.isEmpty, conflicted.isEmpty, failed.isEmpty else {
-                let names = written.map(\.lastPathComponent).joined(separator: ", ")
-                return "recap added to \(names) only"
-            }
-            return "recap added ✓"
+            let others = occupied.count + conflicted.count + failed.count
+            // The difference first: the HUD is one short line, cut at the end.
+            // The log line (`summary`) has the names.
+            return others == 0
+                ? "recap added ✓"
+                : "partial recap: \(written.count) of \(written.count + others) files"
         }
     }
 
@@ -177,8 +178,9 @@ nonisolated final class MeetingTranscriptWriter {
     /// section that still reads like this is the app's to replace.
     private var recapWritten: [URL: String] = [:]
     /// Called with the destination when a new version of a file is ready,
-    /// right before the last look at the file and the replacement. For
-    /// tests: a save by an editor at the worst moment, or a disk error.
+    /// right before the last look at the file and the replacement; for a
+    /// new side file, right after it was created and before it is filled.
+    /// For tests: a save by an editor at the worst moment, or a disk error.
     var willReplace: ((URL) throws -> Void)?
     /// Called with the file right after the app wrote it (through its
     /// handle, by a rename, or as a new side file). For tests: an editor
@@ -203,16 +205,16 @@ nonisolated final class MeetingTranscriptWriter {
     /// folder; the meeting gets its own folder inside it. `project` goes
     /// into the header as a `- Project:` line (none when nil or blank); the
     /// folder's name does not change with it.
-    init(folder: URL, date: Date, contextTitle: String? = nil, project: String? = nil) throws {
+    /// `didCreate` is for tests: called with the transcript right after it
+    /// was created, as an editor or a folder automation could step in.
+    init(folder: URL, date: Date, contextTitle: String? = nil, project: String? = nil,
+         didCreate: ((URL) -> Void)? = nil) throws {
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd HH.mm"
         let base = "\(df.string(from: date)) \(Self.sanitizedTitle(contextTitle ?? "Meeting", fallback: "Meeting"))"
         let directory = Self.availableFolder(parent: folder, base: base)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-        let url = directory.appendingPathComponent("transcript.md")
-        fileURL = url
-        savedURL = url
 
         let tf = DateFormatter()
         tf.dateFormat = "yyyy-MM-dd HH:mm"
@@ -226,10 +228,17 @@ nonisolated final class MeetingTranscriptWriter {
 
         let projectHeader = cleanProject.isEmpty ? "" : "- Project: \(cleanProject)\n"
         let stub = "# \(placeholderTitle)\n\(startedLine)\n\(projectHeader)\n## Transcript\n\n"
-        try stub.data(using: .utf8)!.write(to: url, options: .atomic)
-        handle = try FileHandle(forWritingTo: url)
+        // Created exclusively, and written through the descriptor that
+        // created it from then on: the app never opens by name a file that
+        // someone may have put there in between. The folder is new, so the
+        // name is free; if it is not, the numbering of the side files applies.
+        let made = try Self.createExclusive(stub, in: directory, kind: "recorded", orOriginal: true,
+                                            didWrite: didCreate)
+        fileURL = made.url
+        savedURL = made.url
+        handle = made.handle
         openParagraphOffset = try handle.seekToEnd()
-        liveStamp = Self.stamp(descriptor: handle.fileDescriptor)
+        liveStamp = made.stamp
     }
 
     func append(start: Double, end: Double, label: String, text: String) throws {
@@ -366,37 +375,54 @@ nonisolated final class MeetingTranscriptWriter {
         liveStamp = Self.stamp(descriptor: handle.fileDescriptor)
     }
 
-    /// Make a new file next to the transcript and write `md` into it:
-    /// `transcript (<kind>).md`, or with a number (`transcript (<kind> 2).md`)
-    /// when that name is taken. The file is created exclusively, so one that
-    /// is there already, whoever made it, is never written over.
-    /// With `orOriginal`, `transcript.md` itself is tried first (it is made
-    /// again when it was moved away). Returns the open handle, positioned
-    /// after `md`, and the file's stamp.
+    /// Make a new file next to the transcript and write `md` into it; see
+    /// `createExclusive`. It gets the permissions of `transcript.md` when
+    /// that is there (a transcript the person closed to others stays so).
     private func createSideFile(_ md: String, kind: String, orOriginal: Bool = false) throws
         -> (url: URL, handle: FileHandle, stamp: FileStamp?) {
-        var candidates = orOriginal ? [fileURL] : []
+        var info = stat()
+        let mode = lstat(fileURL.path, &info) == 0 ? info.st_mode & 0o777 : 0o644
+        return try Self.createExclusive(md, in: folderURL, kind: kind, orOriginal: orOriginal, mode: mode,
+                                        willFill: willReplace, didWrite: didWrite)
+    }
+
+    /// Make a new file in `folder` and write `md` into it:
+    /// `transcript (<kind>).md`, or with a number (`transcript (<kind> 2).md`)
+    /// when that name is taken. The file is created exclusively, so one that
+    /// is there already, whoever made it (also a link that points nowhere),
+    /// is never written over. With `orOriginal`, `transcript.md` itself is
+    /// tried first. Returns the open handle, positioned after `md`, and the
+    /// file's stamp. If filling the file fails, it is removed again, but
+    /// only while the name still stands for the file made here: something
+    /// an editor put in its place meanwhile is not the app's to delete.
+    private static func createExclusive(
+        _ md: String, in folder: URL, kind: String, orOriginal: Bool, mode: mode_t = 0o644,
+        willFill: ((URL) throws -> Void)? = nil, didWrite: ((URL) -> Void)? = nil
+    ) throws -> (url: URL, handle: FileHandle, stamp: FileStamp?) {
+        var candidates = orOriginal ? [folder.appendingPathComponent("transcript.md")] : []
         candidates += (1...99).map { number in
-            folderURL.appendingPathComponent("transcript (\(kind)\(number == 1 ? "" : " \(number)")).md")
+            folder.appendingPathComponent("transcript (\(kind)\(number == 1 ? "" : " \(number)")).md")
         }
         for url in candidates {
-            let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, 0o644)
+            let descriptor = open(url.path, O_WRONLY | O_CREAT | O_EXCL, mode)
             if descriptor < 0 {
                 if errno == EEXIST { continue }
                 throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
             }
             let handle = FileHandle(fileDescriptor: descriptor, closeOnDealloc: true)
             do {
+                try willFill?(url)
                 try handle.write(contentsOf: md.data(using: .utf8)!)
                 try handle.synchronize()
             } catch {
-                // Made here a moment ago: the app's own to remove.
+                if let mine = stamp(descriptor: descriptor), stamp(url)?.file == mine.file {
+                    try? FileManager.default.removeItem(at: url)
+                }
                 try? handle.close()
-                try? FileManager.default.removeItem(at: url)
                 throw error
             }
             didWrite?(url)
-            return (url, handle, Self.stamp(descriptor: descriptor))
+            return (url, handle, stamp(descriptor: descriptor))
         }
         throw POSIXError(.EEXIST)
     }
@@ -530,8 +556,17 @@ nonisolated final class MeetingTranscriptWriter {
         for url in targets {
             for attempt in 1...Self.recapAttempts {
                 // A transcript the user moved or deleted is not made again.
-                guard let before = Self.stamp(url) else {
-                    result.missing.append(url)
+                let before: FileStamp
+                do {
+                    guard let found = try Self.lookUp(url) else {
+                        result.missing.append(url)
+                        break
+                    }
+                    before = found
+                } catch {
+                    // There, as far as anyone can tell, but out of reach.
+                    result.failed.append(.init(
+                        url: url, reason: "could not be read (\(error.localizedDescription))"))
                     break
                 }
                 // One that is there and cannot be read is a failure, not a
@@ -544,7 +579,9 @@ nonisolated final class MeetingTranscriptWriter {
                     }
                     current = text
                 } catch {
-                    if Self.stamp(url) == nil {
+                    var gone = false
+                    do { gone = try Self.lookUp(url) == nil } catch {}
+                    if gone {
                         result.missing.append(url)
                     } else {
                         result.failed.append(.init(
@@ -671,6 +708,15 @@ nonisolated final class MeetingTranscriptWriter {
             .appendingPathComponent(".\(url.lastPathComponent).tmp")
         try md.data(using: .utf8)!.write(to: tmp, options: .atomic)
         do {
+            // The new version keeps what the person set on the file: its
+            // permissions (a transcript closed to others stays closed) and
+            // its extended attributes (Finder tags) and access list. Best
+            // effort; neither changes the temp file's modification date.
+            var info = stat()
+            if lstat(url.path, &info) == 0 {
+                _ = chmod(tmp.path, info.st_mode & 0o7777)
+                _ = copyfile(url.path, tmp.path, nil, copyfile_flags_t(COPYFILE_XATTR | COPYFILE_ACL))
+            }
             guard let written = Self.stamp(tmp) else { throw CocoaError(.fileNoSuchFile) }
             try willReplace?(url)
             if Self.stamp(url) != expecting { throw WriteConflict() }
@@ -686,9 +732,20 @@ nonisolated final class MeetingTranscriptWriter {
     }
 
     /// What is at this path now (the link itself, not what it points to).
+    /// Nil when it cannot be told, which every caller takes as "not the
+    /// file the app wrote".
     private static func stamp(_ url: URL) -> FileStamp? {
+        try? lookUp(url)
+    }
+
+    /// Like `stamp`, but tells "nothing there" (nil) from "cannot be
+    /// looked at" (throws: no permission on the folder, an I/O error).
+    private static func lookUp(_ url: URL) throws -> FileStamp? {
         var info = stat()
-        guard lstat(url.path, &info) == 0 else { return nil }
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT || errno == ENOTDIR { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
         return FileStamp(info)
     }
 

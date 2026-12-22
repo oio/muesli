@@ -261,7 +261,7 @@ struct TranscriptEditSafetyTests {
         #expect(result.summary.hasPrefix("recap written to transcript.md; transcript (refined).md could not be written ("))
         #expect(!result.summary.contains("left as it is"))
         // The HUD does not claim more than happened.
-        #expect(result.hudMessage == "recap added to transcript.md only")
+        #expect(result.hudMessage == "partial recap: 1 of 2 files")
         // Once the disk takes it, the copy gets the same recap.
         try FileManager.default.removeItem(at: tmp)
         let again = w.setRecap(Self.recap)
@@ -307,8 +307,11 @@ struct TranscriptEditSafetyTests {
         typealias Write = MeetingTranscriptWriter.RecapWrite
         #expect(Write(written: [a, b]).hudMessage == "recap added ✓")
         #expect(Write(written: [a], missing: [b]).hudMessage == "recap added ✓")
-        #expect(Write(written: [b], occupied: [a]).hudMessage == "recap added to transcript (refined).md only")
-        #expect(Write(written: [a], conflicted: [b]).hudMessage == "recap added to transcript.md only")
+        // The difference comes first: the HUD cuts a long line at its end.
+        #expect(Write(written: [b], occupied: [a]).hudMessage == "partial recap: 1 of 2 files")
+        #expect(Write(written: [a], conflicted: [b]).hudMessage == "partial recap: 1 of 2 files")
+        #expect(Write(written: [a, b], failed: [.init(url: a, reason: "x")]).hudMessage
+                == "partial recap: 2 of 3 files")
         #expect(Write(occupied: [a]).hudMessage == nil)
         #expect(Write().hudMessage == nil)
     }
@@ -417,13 +420,19 @@ struct TranscriptEditSafetyTests {
     @Test func finding3_aRecordedNameThatIsTakenIsNeverWrittenOver() throws {
         let w = try liveWriter()
         try w.append(start: 1, end: 2, label: "You", text: "First line.")
+        // The name is taken in a way a look at the path does not show: a
+        // link to a file that is not there yet. Writing "to the free name"
+        // would write through it, into the person's file elsewhere.
         let taken = recordedCopy(of: w)
-        try saveByReplacement("My own file with this name.\n", to: taken)
+        let elsewhere = w.folderURL.appendingPathComponent("my notes elsewhere.md")
+        try FileManager.default.createSymbolicLink(atPath: taken.path, withDestinationPath: elsewhere.path)
+        #expect(!FileManager.default.fileExists(atPath: taken.path))
         try appendInPlace("My note.\n", to: w.fileURL)
         let edited = try read(w.fileURL)
         try w.append(start: 10, end: 12, label: "Them", text: "Second line.")
         try w.finalize(duration: 65, modelLine: "m")
-        #expect(try read(taken) == "My own file with this name.\n")
+        #expect(try FileManager.default.destinationOfSymbolicLink(atPath: taken.path) == elsewhere.path)
+        #expect(!FileManager.default.fileExists(atPath: elsewhere.path))
         #expect(try read(w.fileURL) == edited)
         #expect(w.savedURL.lastPathComponent == "transcript (recorded 2).md")
         #expect(try read(w.savedURL).contains("[00:00:10] Them: Second line."))
@@ -448,5 +457,98 @@ struct TranscriptEditSafetyTests {
         #expect(try read(w.fileURL).replacingOccurrences(of: "## Recap\n\n" + Self.recap + "\n\n", with: "") == edited)
         let names = try FileManager.default.contentsOfDirectory(atPath: w.folderURL.path).sorted()
         #expect(names == ["transcript (recorded).md", "transcript.md"])
+    }
+
+    // MARK: Review of oio #21, round 2
+
+    /// Point 3: a side file whose filling fails is removed only while its
+    /// name still stands for the file the app made.
+    @Test func finding3_aFailedSideFileWriteDoesNotDeleteWhatAnEditorPutThere() throws {
+        let w = try finishedWriter()
+        try appendInPlace("My note.\n", to: w.fileURL)        // so the refinement makes a copy
+        let side = w.folderURL.appendingPathComponent("transcript (refined).md")
+        struct DiskFull: Error {}
+        // The app has created the copy; an editor replaces it; the app's write fails.
+        w.willReplace = { destination in
+            guard destination == side else { return }
+            try "The editor's file.\n".write(to: side, atomically: true, encoding: .utf8)
+            throw DiskFull()
+        }
+        let refined: [MeetingTranscriptWriter.Segment] = [.init(start: 1, end: 2, label: "You", text: "Refined line.")]
+        #expect(throws: DiskFull.self) {
+            try w.rewriteFinal(duration: 65, modelLine: "nemotron", segments: refined)
+        }
+        #expect(try read(side) == "The editor's file.\n")
+        // Without an editor in the way, the app's own unfinished file is removed.
+        try FileManager.default.removeItem(at: side)
+        w.willReplace = { destination in
+            if destination == side { throw DiskFull() }
+        }
+        #expect(throws: DiskFull.self) {
+            try w.rewriteFinal(duration: 65, modelLine: "nemotron", segments: refined)
+        }
+        #expect(!FileManager.default.fileExists(atPath: side.path))
+    }
+
+    /// Point 5: a replacement keeps the file's permissions and attributes.
+    @Test func finding4_aReplacementKeepsTheFilesPermissionsAndAttributes() throws {
+        let w = try finishedWriter()
+        let path = w.fileURL.path
+        try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: path)
+        let tag = Array("Red".utf8)
+        #expect(setxattr(path, "studio.oio.muesli.test-tag", tag, tag.count, 0, 0) == 0)
+        let before = try read(w.fileURL)
+        func mode(_ url: URL) throws -> Int {
+            (try FileManager.default.attributesOfItem(atPath: url.path)[.posixPermissions] as? Int) ?? -1
+        }
+        // The recap replaces the file.
+        #expect(w.setRecap(Self.recap).written == [w.fileURL])
+        #expect(try read(w.fileURL) != before)
+        #expect(try mode(w.fileURL) == 0o600)
+        var value = [UInt8](repeating: 0, count: 16)
+        let length = getxattr(path, "studio.oio.muesli.test-tag", &value, value.count, 0, 0)
+        #expect(length == tag.count)
+        #expect(Array(value.prefix(max(0, length))) == tag)
+        // So does the refinement, and a copy next to a closed transcript is closed too.
+        let refined: [MeetingTranscriptWriter.Segment] = [.init(start: 1, end: 2, label: "You", text: "Refined line.")]
+        #expect(try w.rewriteFinal(duration: 65, modelLine: "nemotron", segments: refined) == w.fileURL)
+        #expect(try mode(w.fileURL) == 0o600)
+        try appendInPlace("My note.\n", to: w.fileURL)
+        let side = try w.rewriteFinal(duration: 65, modelLine: "nemotron", segments: refined)
+        #expect(side != w.fileURL)
+        #expect(try mode(side) == 0o600)
+    }
+
+    /// Point 8: a file that cannot be looked at is a failure, not a missing file.
+    @Test func finding8_aFileOutOfReachIsAFailureNotAMissingFile() throws {
+        let w = try finishedWriter()
+        let folder = w.folderURL.path
+        try FileManager.default.setAttributes([.posixPermissions: 0o000], ofItemAtPath: folder)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder) }
+        let result = w.setRecap(Self.recap)
+        #expect(result.missing.isEmpty)
+        #expect(result.failed.map(\.url) == [w.fileURL])
+        #expect(result.hasFailures)
+        #expect(result.hudMessage == nil)
+    }
+
+    /// Point 2: the app writes the file it created, through the descriptor
+    /// that created it.
+    @Test func finding3_theTranscriptIsCreatedNewAndNeverAdoptedByName() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("muesli-edit-safety-tests-\(UUID().uuidString)")
+        // Replaced the moment it exists, before the app could open it by
+        // name: the app's handle is on the file it made, and the
+        // replacement is the user's.
+        let w = try MeetingTranscriptWriter(
+            folder: dir, date: Date(timeIntervalSince1970: 1_800_000_000), contextTitle: "Budget call",
+            didCreate: { url in
+                try? "Put here by someone else.\n".write(to: url, atomically: true, encoding: .utf8)
+            })
+        #expect(w.fileURL.lastPathComponent == "transcript.md")
+        try w.append(start: 1, end: 2, label: "You", text: "First line.")
+        try w.finalize(duration: 65, modelLine: "m")
+        #expect(try read(w.fileURL) == "Put here by someone else.\n")
+        #expect(try read(recordedCopy(of: w)).contains("[00:00:01] You: First line."))
     }
 }

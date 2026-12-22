@@ -7,6 +7,7 @@
 //
 
 import AppKit
+import CoreServices
 import Sparkle
 import os
 
@@ -62,6 +63,29 @@ enum UpdatePolicy {
         if recapping { return .recapping }
         if settingsInUse { return .windowOpen }
         return nil
+    }
+
+    /// Why the system asks apps to quit: log out, restart and shut down, each
+    /// with and without its confirmation dialog (`AERegistry.h`).
+    static let systemQuitReasons: Set<OSType> = [
+        OSType(kAELogOut), OSType(kAEReallyLogOut), OSType(kAEShowRestartDialog), OSType(kAERestart),
+        OSType(kAEShowShutdownDialog), OSType(kAEShutDown),
+    ]
+
+    /// Whether a quit event comes with a logout, restart or shutdown. Such
+    /// an event carries `kAEQuitReason`; the SDK documents it as a
+    /// parameter, and it is looked for as an attribute too. A plain quit
+    /// request (Sparkle's installer, AppleScript) has none.
+    static func isSystemShutdown(quitEvent: NSAppleEventDescriptor?) -> Bool {
+        guard let quitEvent else { return false }
+        let keyword = AEKeyword(kAEQuitReason)
+        let reasons = [quitEvent.paramDescriptor(forKeyword: keyword),
+                       quitEvent.attributeDescriptor(forKeyword: keyword)]
+        return reasons.contains { reason in
+            guard let reason else { return false }
+            return systemQuitReasons.contains(reason.enumCodeValue)
+                || systemQuitReasons.contains(reason.typeCodeValue)
+        }
     }
 
     /// What Start says while the app is about to relaunch for an update.
@@ -208,6 +232,47 @@ final class RelaunchGate {
     /// The install failed or was postponed after all: starts are fine again.
     func relaunchCalledOff() {
         approvedAt = nil
+    }
+}
+
+/// What `applicationShouldTerminate` does with a quit request that may be an
+/// update's: cancel it while muesli is busy, and quit once it is idle. No
+/// AppKit calls in here (busy, quit and the wait are closures), so it can be
+/// tested.
+@MainActor
+final class UpdateQuitDeferral {
+    private let gate: RelaunchGate
+    private let busy: () -> Bool
+    private let quit: () -> Void
+    private let wait: () async -> Void
+    /// The wait for idle, while one is running.
+    private(set) var waiting: Task<Void, Never>?
+
+    init(gate: RelaunchGate, busy: @escaping () -> Bool, quit: @escaping () -> Void,
+         wait: @escaping () async -> Void = { try? await Task.sleep(for: .seconds(2)) }) {
+        self.gate = gate
+        self.busy = busy
+        self.quit = quit
+        self.wait = wait
+    }
+
+    /// True: cancel this termination; muesli quits by itself when it is
+    /// idle (one wait, however many requests arrive). False: go on as for
+    /// any quit.
+    func shouldCancel(askedByPerson: Bool, quitEvent: NSAppleEventDescriptor?) -> Bool {
+        let answer = gate.terminationAnswer(busy: busy(), askedByPerson: askedByPerson,
+                                            systemShutdown: UpdatePolicy.isSystemShutdown(quitEvent: quitEvent))
+        guard answer == .whenIdle else { return false }
+        if waiting == nil {
+            waiting = Task {
+                while busy() { await wait() }
+                // Same turn of the main actor as the check: nothing can
+                // start in between.
+                waiting = nil
+                quit()
+            }
+        }
+        return true
     }
 }
 
