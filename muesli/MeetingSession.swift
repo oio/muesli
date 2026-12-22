@@ -629,9 +629,15 @@ final class MeetingSession {
         }
         audio = nil
 
-        let savedMessage = stillFailed > 0
+        var savedMessage = stillFailed > 0
             ? "meeting saved · \(stillFailed) part\(stillFailed == 1 ? "" : "s") not transcribed, audio kept"
             : "meeting saved → \(transcript.folderURL.lastPathComponent)"
+        // The user edited transcript.md during the recording: it was left
+        // alone and the transcript is in a file next to it.
+        let editedWhileRecording = transcriptSaved && transcript.savedURL != transcript.fileURL
+        if editedWhileRecording {
+            savedMessage += " · transcript edited meanwhile, saved as \(transcript.savedURL.lastPathComponent)"
+        }
         if !transcriptSaved {
             HUD.shared.show("meeting finalize failed · incremental transcript preserved", delay: 4)
         } else if let channels {
@@ -646,7 +652,7 @@ final class MeetingSession {
                 spans: spans, duration: duration, diarized: diarizationActive,
                 savedMessage: savedMessage))
         } else {
-            HUD.shared.show(savedMessage, delay: stillFailed > 0 ? 5 : 1.2)
+            HUD.shared.show(savedMessage, delay: stillFailed > 0 || editedWhileRecording ? 5 : 1.2)
             // No refinement: the live transcript is the final one.
             scheduleRecap(transcript)
         }
@@ -753,7 +759,7 @@ final class MeetingSession {
             let rules = vocab.rules
             // Screenshots stay; speech and failure markers are replaced (the
             // refinement heard the whole recording).
-            transcript.segments = transcript.segments.filter { $0.kind == .screenshot }
+            let segments = transcript.segments.filter { $0.kind == .screenshot }
                 + refined.compactMap { seg in
                     let text = TranscriptPostProcessor.applyingVocabulary(seg.text, rules: rules)
                         .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -762,12 +768,16 @@ final class MeetingSession {
                 }
             var modelLine = model ?? NemotronRefiner.modelName
             if request.diarized { modelLine += " · sortformer-4spk-v2.1" }
-            let written = try transcript.rewriteFinal(duration: request.duration, modelLine: modelLine)
+            // The writer takes the new segments only if the write succeeds:
+            // after a failed one the recap is made from the saved transcript.
+            let written = try transcript.rewriteFinal(duration: request.duration, modelLine: modelLine,
+                                                      segments: segments)
             log.info("Nemotron refinement: \(refined.count) segments in \(Int(Date().timeIntervalSince(started)))s")
-            showRefineHUD(written == transcript.fileURL
+            let inPlace = written == transcript.savedURL
+            showRefineHUD(inPlace
                           ? "transcript refined ✓"
                           : "transcript edited meanwhile · refined copy saved next to it",
-                          autoHide: true, delay: written == transcript.fileURL ? 2 : 5)
+                          autoHide: true, delay: inPlace ? 2 : 5)
         } catch {
             refineShowing = nil
             guard !refinesAbandoned else { return }
@@ -791,8 +801,9 @@ final class MeetingSession {
     }
 
     /// Asks the gateway for a recap and puts it at the top of the saved
-    /// transcript. Any failure leaves the transcript as it is: a log line,
-    /// nothing on screen.
+    /// transcript. A failure to make one leaves the transcript as it is: a
+    /// log line, nothing on screen. When the recap was made, the log says
+    /// which file got it and which did not (`RecapWrite.summary`).
     private func recap(_ transcript: MeetingTranscriptWriter, config: GatewayConfig) async {
         let started = Date()
         let recapper = self.recapper
@@ -800,12 +811,14 @@ final class MeetingSession {
         cancelRunningRecap = { work.cancel() }
         defer { cancelRunningRecap = nil }
         do {
-            let written = try await work.value
-            guard !written.isEmpty else {
-                log.info("Recap made, but the transcript is not where it was saved; nothing written")
-                return
+            let result = try await work.value
+            let seconds = Int(Date().timeIntervalSince(started))
+            if result.hasFailures {
+                log.error("Recap made in \(seconds)s: \(result.summary, privacy: .public)")
+            } else {
+                log.info("Recap made in \(seconds)s: \(result.summary, privacy: .public)")
             }
-            log.info("Recap added in \(Int(Date().timeIntervalSince(started)))s")
+            guard !result.written.isEmpty else { return }
             // Not over a refinement's progress line of a later meeting.
             if refineShowing == nil { showRefineHUD("recap added ✓", autoHide: true, delay: 2) }
         } catch RecapError.nothingToRecap {
@@ -813,7 +826,7 @@ final class MeetingSession {
         } catch {
             guard !refinesAbandoned else { return }
             let why = (error as? GatewayError)?.userMessage ?? String(describing: error)
-            log.error("Recap failed, transcript left as it is: \(why, privacy: .public)")
+            log.error("No recap made, transcript left as it is: \(why, privacy: .public)")
         }
     }
 

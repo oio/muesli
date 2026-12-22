@@ -142,8 +142,18 @@ scheduled check has found one; greyed out when the build has no updater), **Quit
   (`meeting.isActive`), so no update window comes up during one. A check from the menu always runs.
 - Updates install silently (`SUAutomaticallyUpdate`): Sparkle downloads in the background, and
   `updater(_:willInstallUpdateOnQuit:immediateInstallationBlock:)` hands the install to `DeferredInstall`,
-  which runs it after `idlePollsNeeded` idle polls in a row (5 s timer; busy = `meeting.isActive`,
-  refining or recapping). `shouldPostponeRelaunchForUpdate` re-checks right before the relaunch. After the relaunch,
+  which runs it after `idlePollsNeeded` idle polls in a row (5 s timer; busy = `UpdatePolicy.blocker`:
+  a meeting, the open start prompt, a start just committed, refining, recapping, or Settings in use).
+  `shouldPostponeRelaunchForUpdate` re-checks right before the relaunch.
+- **A meeting start and a relaunch exclude each other** (`RelaunchGate`, main actor). Return in the start
+  prompt reserves the start at once (`reserveStart`, released when `MeetingSession.start` returns), and a
+  reserved start or the open prompt blocks every relaunch, also "Restart to Update" (only Settings does
+  not hold that one back). Letting an install go is the approval (`DeferredInstall.start`, a
+  `shouldPostponeRelaunchForUpdate` that returns false, `willInstallUpdate`): from then on Start only
+  shows "updating muesli…", because Sparkle asks the app to quit some time later and does not ask its
+  delegate again when it resumes a postponed install. The approval ends when Sparkle reports an error
+  (`didAbortWithError`), when the relaunch is postponed after all, or after `approvalLifetime` (120 s)
+  without a quit, so a stuck install cannot refuse meetings for good. After the relaunch,
   `noteLaunch` compares `CFBundleShortVersionString` with `lastLaunchedVersion` and shows
   "muesli has been updated!" once (test pairs must differ in the short version, not only the build).
 - muesli has no Dock icon, so Sparkle's window for a scheduled find can open behind other windows.
@@ -484,21 +494,39 @@ therefore 3 to 30 s (a final flushed chunk can be shorter), far inside the gatew
   commit.
 - Segments have a `kind`: `.speech`, `.failed` or `.screenshot`. A failure marker or screenshot line is
   written at once and never merges into a paragraph. Removing a marker changes only the in-memory list; finalize rewrites the file.
+- **What a person typed into a transcript is never thrown away.** The writer remembers what a file
+  looked like after its own last write (`FileStamp`: inode, size, modification time) and looks again
+  before the next one, the last time right before a temp file replaces it (`write(_:to:expecting:)`).
+  A file that changed is the user's from then on and gets nothing more from the recording.
+- Editing `transcript.md` while the meeting is recorded (a save by replacement or in place) moves the
+  recording to `transcript (recorded).md` next to it (`transcript (recorded 2).md` if that one is edited
+  too): it starts with everything so far and is appended to like the original, so a crash still leaves
+  the whole transcript. `savedURL` is the file the app writes to; finalize writes there and the HUD
+  says so. A `transcript.md` that was moved away is made again.
 - Finalize sorts the segments by start time and atomically replaces the file (temp file + replace) with
   title, start time, `- Duration:`, `- Model:` and the transcript. The model line is the model name the
   gateway reported plus ` (gateway)`, and ` · sortformer-4spk-v2.1` when diarization was active.
-- `rewriteFinal` writes the file again after finalize with the current segments; the refinement uses
-  it. `finalize` remembers the file's modification date. If it changed (the user edited the saved
-  transcript while the refinement ran), the file is left alone and the new version goes to
-  `transcript (refined).md` next to it.
+- `rewriteFinal` writes the file again after finalize; the refinement uses it, passing its segments
+  (`rewriteFinal(duration:modelLine:segments:)`), which the writer keeps only if the write succeeds:
+  after a failed write the segments, and so the recap's source, are the saved ones. `finalize`
+  remembers the file's stamp. If it changed (the user edited the saved transcript while the refinement
+  ran), the file is left alone and the new version goes to `transcript (refined).md` next to it.
 - `setRecap` puts a `## Recap` section between the header list and `## Transcript` (see "Recap"). It
-  edits the file as it is on disk and replaces it atomically. `insertingRecap` is a pure function and
-  must never delete the user's text: it replaces only a `## Recap` section that sits before
-  `## Transcript` (the app's own place, up to the next `#`/`##` heading); a `## Recap` heading after
-  `## Transcript` is the user's and stays; in a file without `## Transcript` it inserts after the header
-  list and removes nothing. Applying it twice with the same recap changes nothing.
+  edits each file as it is on disk and replaces it atomically; a file saved by someone else between
+  the read and the replacement is read and merged again (`recapAttempts`, 3) and then left alone.
+  `insertingRecap` is a pure function and must never delete the user's text. The writer remembers the
+  recap it wrote into each file (`recapWritten`), and only a `## Recap` section before `## Transcript`
+  that still begins with exactly those lines is replaced (just those lines). Any other `## Recap`
+  section there is the user's (handwritten, or the app's after an edit): `insertingRecap` returns nil
+  and that file gets no recap. A second heading such as `## Recap (muesli)` was considered and not
+  done: it would need the same ownership rule again and leaves two recaps to reconcile. A `## Recap`
+  heading after `## Transcript` is the user's notes and is not in the way; in a file without
+  `## Transcript` the recap goes after the header list, nothing is removed, and a `## Recap` anywhere
+  counts as the user's. Applying it twice with the same recap changes nothing.
   The writer remembers the recap, so a later `rewriteFinal` keeps it, and the recap's own write does
   not count as an edit by the user.
+- `setRecap` returns a `RecapWrite`: per file `written`, `occupied`, `conflicted`, `missing` or
+  `failed`. One file failing does not stop the others, and `summary` is the log line.
 - A new kind of timestamped entry is one more `Segment.Kind` case plus one more branch in `renderEntry`.
   The screenshot entry was added that way (next section).
 
@@ -619,11 +647,13 @@ no model and no prompt. There are no talk-time statistics, on purpose.
   up to an hour). Either way one place is left, and a full key is a 429 that the submit retries. A `truncated`
   result (the transcript was longer than the model reads) gets `truncatedNote` under it.
 - **Into the file.** `MeetingTranscriptWriter.addRecap(using:config:)` asks and then calls `setRecap`,
-  which writes `transcript.md` and, when the refinement saved one, `transcript (refined).md`. What the
-  user changed in the file stays; a transcript that was moved away is not made again.
-- **Any failure leaves the transcript as it is**: one log line (category `Meeting`), nothing on
-  screen. A gateway without a recap service answers 404, which is such a failure. Success shows
-  `recap added ✓` for a moment.
+  which writes `transcript.md`, the recorded copy if the recording ended in one, and, when the
+  refinement saved one, `transcript (refined).md`. What the user changed in the file stays, a file
+  with a recap of the user's gets none, and a transcript that was moved away is not made again.
+- **No recap made leaves the transcript as it is**: one log line (category `Meeting`), nothing on
+  screen. A gateway without a recap service answers 404, which is such a failure. When a recap was
+  made, the log line says which file got it and which did not (an error line if a write failed);
+  `recap added ✓` shows for a moment when at least one file has it.
 - **Quit and updates.** `isRecapping` holds an update back like `isRefining` (`UpdateBlocker.recapping`),
   and `abandonRefinements()` gives recaps up too. A recap is not picked up again after a relaunch.
 
@@ -719,7 +749,8 @@ those areas, test with a signed installed build and check what applies:
 - Switching the default output device, and unplugging the microphone, during a meeting.
 - Updating: an older installed release finds the new one (**Check for Updates…**, and by itself within
   6 hours), installs it and relaunches; the macOS permissions are still granted afterwards; no update
-  window during a meeting; "Install and Relaunch" pressed during a meeting saves the meeting first.
+  window during a meeting; "Install and Relaunch" pressed during a meeting saves the meeting first;
+  Start pressed right after "Restart to Update" shows "updating muesli…" and records nothing.
 - Gateway failures: a wrong key (401 halt, then fixing it in Settings), the gateway unreachable for a
   while (markers, then recovery at finalize), unreachable until the end (markers stay, audio kept).
 - `kill -9` during a meeting: the markdown and the WAV must be usable.
@@ -728,12 +759,13 @@ those areas, test with a signed installed build and check what applies:
   `You`/`Them`/`Speaker N`, screenshots still in place), a meeting over 20 minutes (two windows), the
   gateway or the transcription server down after the meeting (Parakeet transcript untouched, "not refined"), a second
   meeting started while the first is being refined, editing the saved transcript during a refinement
-  (`transcript (refined).md`), quitting during a refinement (the gateway log shows the DELETE, and the
+  (`transcript (refined).md`), editing `transcript.md` during the recording (`transcript (recorded).md`,
+  the edit untouched), quitting during a refinement (the gateway log shows the DELETE, and the
   next meeting's upload is not rate limited), and the setting off.
 - Recap against the real gateway: a meeting with a refinement (the recap appears above `## Transcript`
   some minutes after "transcript refined", in the meeting's language), one with the refinement off,
   the recap service down (transcript untouched, one log line), a transcript edited before the recap
-  arrives (the edit stays), quitting while a recap is pending (the gateway log shows the DELETE), and
+  arrives (the edit stays), a `## Recap` written by hand before it arrives (no recap added), quitting while a recap is pending (the gateway log shows the DELETE), and
   the setting off.
 - Unplugging or switching off a Bluetooth headset mid-meeting: the menu, the HUD and Stop must stay
   responsive while the mic is rebuilt.

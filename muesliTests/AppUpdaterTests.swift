@@ -101,7 +101,9 @@ struct AppUpdaterTests {
     @MainActor final class Scene {
         var blocker: UpdateBlocker?
         var installs = 0
-        lazy var deferred = DeferredInstall(blocker: { [unowned self] in self.blocker })
+        var clock = Date(timeIntervalSince1970: 1_800_000_000)
+        lazy var gate = RelaunchGate(now: { [unowned self] in self.clock })
+        lazy var deferred = DeferredInstall(blocker: { [unowned self] in self.blocker }, gate: gate)
         func hold(_ version: String = "1.0.3") {
             deferred.hold(version: version) { [unowned self] in self.installs += 1 }
         }
@@ -199,6 +201,126 @@ struct AppUpdaterTests {
         #expect(scene.deferred.poll() == .started)
         #expect(scene.installs == 0)
         #expect(second == 1)
+    }
+
+    // MARK: - Finding 2 (oio #20): a meeting start and a relaunch exclude each other
+
+    @Test @MainActor func finding2_aCommittedStartHoldsTheRelaunchBack() {
+        let scene = Scene()
+        scene.hold()
+        #expect(scene.deferred.poll() == .waiting)
+        // Return in the start prompt: the prompt is gone and the session
+        // does not say "starting" yet, so the app's own blocker sees nothing.
+        #expect(scene.gate.reserveStart())
+        #expect(scene.blocker == nil)
+        for _ in 0..<5 { #expect(scene.deferred.poll() == .blocked(.meeting)) }
+        #expect(scene.deferred.installNow() == .blocked(.meeting))
+        #expect(scene.installs == 0)
+        #expect(!scene.gate.relaunchApproved)
+        // The meeting records, then ends; only then the update goes in.
+        scene.blocker = .meeting
+        scene.gate.releaseStart()
+        #expect(scene.deferred.poll() == .blocked(.meeting))
+        scene.blocker = nil
+        #expect(scene.deferred.poll() == .waiting)
+        #expect(scene.deferred.poll() == .started)
+        #expect(scene.installs == 1)
+    }
+
+    /// Sparkle asks the app to quit some time after the install was let
+    /// go. Until then nothing may start.
+    @Test @MainActor func finding2_startIsRefusedBetweenTheApprovalAndTheQuit() {
+        let scene = Scene()
+        scene.hold()
+        #expect(scene.deferred.poll() == .waiting)
+        #expect(scene.gate.reserveStart())       // still fine: nothing approved
+        scene.gate.releaseStart()
+        #expect(scene.deferred.poll() == .started)
+        #expect(scene.installs == 1)
+        // The quit request has not arrived yet.
+        #expect(scene.gate.relaunchApproved)
+        #expect(!scene.gate.reserveStart())
+        #expect(!scene.gate.startReserved)
+        scene.clock += 30
+        #expect(!scene.gate.reserveStart())
+        #expect(UpdatePolicy.updatingMessage == "updating muesli…")
+    }
+
+    /// A postponed install is resumed through the held closure, and Sparkle
+    /// does not ask its delegate again: running it is the approval. The
+    /// same goes for "Restart to Update".
+    @Test @MainActor func finding2_thePostponedContinuationAndTheMenuApproveToo() {
+        let scene = Scene()
+        scene.blocker = .meeting
+        scene.hold()                              // as shouldPostponeRelaunchForUpdate does
+        #expect(scene.deferred.poll() == .blocked(.meeting))
+        #expect(scene.gate.reserveStart())        // meetings still start while it waits
+        scene.gate.releaseStart()
+        scene.blocker = nil
+        #expect(scene.deferred.poll() == .waiting)
+        #expect(scene.deferred.poll() == .started)
+        #expect(!scene.gate.reserveStart())
+
+        let menu = Scene()
+        menu.blocker = .windowOpen                // Settings open: the person asked anyway
+        menu.hold()
+        #expect(menu.deferred.installNow() == .started)
+        #expect(menu.installs == 1)
+        #expect(!menu.gate.reserveStart())
+    }
+
+    @Test @MainActor func finding2_startsAreFineAgainWhenTheInstallFailsOrNeverQuits() {
+        let scene = Scene()
+        scene.hold()
+        #expect(scene.deferred.installNow() == .started)
+        #expect(!scene.gate.reserveStart())
+        scene.gate.relaunchCalledOff()            // Sparkle reported an error, or postponed
+        #expect(scene.gate.reserveStart())
+        scene.gate.releaseStart()
+
+        scene.hold("1.0.4")
+        #expect(scene.deferred.installNow() == .started)
+        scene.clock += RelaunchGate.approvalLifetime - 1
+        #expect(!scene.gate.reserveStart())
+        scene.clock += 1                          // no quit followed: the install is stuck
+        #expect(!scene.gate.relaunchApproved)
+        #expect(scene.gate.reserveStart())
+    }
+
+    @Test @MainActor func finding2_aReservedStartCannotBeApprovedOver() {
+        let gate = RelaunchGate()
+        #expect(gate.reserveStart())
+        #expect(!gate.approveRelaunch())
+        #expect(!gate.relaunchApproved)
+        gate.releaseStart()
+        #expect(gate.approveRelaunch())
+        #expect(gate.relaunchApproved)
+    }
+
+    /// The open start prompt is a meeting about to start, not a window like
+    /// Settings: "Restart to Update" does not pass it either.
+    @Test @MainActor func finding2_theOpenStartPromptBlocksEvenARestartFromTheMenu() {
+        func blocker(meeting: Bool = false, prompt: Bool = false, reserved: Bool = false,
+                     refining: Bool = false, recapping: Bool = false, settings: Bool = false) -> UpdateBlocker? {
+            UpdatePolicy.blocker(meetingActive: meeting, startPromptOpen: prompt, startReserved: reserved,
+                                 refining: refining, recapping: recapping, settingsInUse: settings)
+        }
+        #expect(blocker() == nil)
+        #expect(blocker(prompt: true) == .meeting)
+        #expect(blocker(reserved: true) == .meeting)
+        #expect(blocker(meeting: true, refining: true) == .meeting)
+        #expect(blocker(refining: true, recapping: true, settings: true) == .refining)
+        #expect(blocker(recapping: true) == .recapping)
+        #expect(blocker(settings: true) == .windowOpen)
+
+        let scene = Scene()
+        scene.blocker = blocker(prompt: true, settings: true)
+        scene.hold()
+        #expect(scene.deferred.installNow() == .blocked(.meeting))
+        #expect(scene.installs == 0)
+        // Settings alone still does not hold a restart the person chose.
+        scene.blocker = blocker(settings: true)
+        #expect(scene.deferred.installNow() == .started)
     }
 
     @Test func waitMessagesNameTheVersionAndTheReason() {

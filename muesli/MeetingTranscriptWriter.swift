@@ -19,8 +19,16 @@
 //
 //  A finished transcript can get a recap (`setRecap`): a `## Recap` section
 //  between the header list and `## Transcript`. It is put into the file as
-//  it is on disk, so an edit by the user stays; only the app's own recap
-//  section, in that place, is ever replaced.
+//  it is on disk, so an edit by the user stays; only a recap the app wrote
+//  itself, and that is still as it wrote it, is ever replaced.
+//
+//  What a person typed into the file is never thrown away. The writer
+//  remembers what each file looked like after its own last write (identity,
+//  size and modification date, `FileStamp`) and looks again before the next
+//  one. A file that changed in between is the user's from then on: nothing
+//  more is written into it, and the app's version goes into a file next to
+//  it (`transcript (recorded).md` during and at the end of the recording,
+//  `transcript (refined).md` for the refinement).
 //
 //  Layout (as in ora): every meeting has its own folder,
 //  `<meetings folder>/yyyy-MM-dd HH.mm <title>/`, holding `transcript.md`,
@@ -48,8 +56,64 @@ nonisolated final class MeetingTranscriptWriter {
         var kind: Kind = .speech
     }
 
+    /// What a file looked like right after the app wrote it. A save by an
+    /// editor changes at least one of the three: a save by replacement is
+    /// another file, a save in place moves the modification date.
+    struct FileStamp: Equatable, Sendable {
+        let file: UInt64
+        let size: Int64
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+    }
+
+    /// The file already changed, or changed while the new version was being
+    /// prepared: nothing was written.
+    struct WriteConflict: Error {}
+
+    /// What `setRecap` did, file by file.
+    struct RecapWrite: Equatable, Sendable {
+        struct Failure: Equatable, Sendable {
+            let url: URL
+            let reason: String
+        }
+        /// These hold the recap now.
+        var written: [URL] = []
+        /// These have a `## Recap` the app did not write, or one of the
+        /// app's that was edited since: left alone.
+        var occupied: [URL] = []
+        /// These were saved by someone else at every try: left alone.
+        var conflicted: [URL] = []
+        /// Moved or deleted since they were saved: not made again.
+        var missing: [URL] = []
+        /// The write failed; the file is as it was.
+        var failed: [Failure] = []
+
+        /// Some file that should have got the recap did not, for a reason
+        /// that is not the user's choice.
+        var hasFailures: Bool { !failed.isEmpty || !conflicted.isEmpty }
+
+        /// One line for the log: which file got the recap and which did not.
+        var summary: String {
+            func names(_ urls: [URL]) -> String {
+                urls.map(\.lastPathComponent).joined(separator: ", ")
+            }
+            var parts = [written.isEmpty ? "no recap written" : "recap written to \(names(written))"]
+            if !occupied.isEmpty { parts.append("\(names(occupied)) has a recap of the user's, left alone") }
+            if !conflicted.isEmpty { parts.append("\(names(conflicted)) kept being saved, left alone") }
+            if !missing.isEmpty { parts.append("\(names(missing)) is not where it was saved") }
+            for failure in failed {
+                parts.append("\(failure.url.lastPathComponent) could not be written (\(failure.reason))")
+            }
+            return parts.joined(separator: "; ")
+        }
+    }
+
     /// `<meeting folder>/transcript.md`.
     let fileURL: URL
+    /// The file this meeting's transcript is written to: `fileURL`, unless
+    /// the user edited that during the recording; then a file next to it
+    /// (`transcript (recorded).md`).
+    private(set) var savedURL: URL
     /// The meeting's own folder: transcript, audio and screenshots live here.
     var folderURL: URL { fileURL.deletingLastPathComponent() }
     /// In-memory mirror of everything appended. Internal setter on purpose:
@@ -68,13 +132,25 @@ nonisolated final class MeetingTranscriptWriter {
     private var openParagraph: (start: Double, end: Double, label: String, texts: [String])?
     /// Screenshots taken so far in this meeting; the next one's number.
     private var screenshotSequence = 0
-    /// Modification date of the transcript as `finalize` left it, so a later
-    /// rewrite (the Nemotron refinement) can tell whether the user has edited
-    /// the file in the meantime.
-    private var finalizedModified: Date?
+    /// The live file as the app's last write left it. Checked before every
+    /// write of the recording.
+    private var liveStamp: FileStamp?
+    /// The saved transcript as `finalize` (or a later write of the app's)
+    /// left it, so a later rewrite (the Nemotron refinement) can tell
+    /// whether the user has edited the file in the meantime.
+    private var finalizedStamp: FileStamp?
     /// The recap above the transcript, once one was made (`setRecap`); a
     /// later rewrite keeps it.
     private(set) var recap: String?
+    /// The recap the app put into each file, exactly as written. Only a
+    /// section that still reads like this is the app's to replace.
+    private var recapWritten: [URL: String] = [:]
+    /// Called with the destination when a new version of a file is ready,
+    /// right before the last look at the file and the replacement. For
+    /// tests: a save by an editor at the worst moment, or a disk error.
+    var willReplace: ((URL) throws -> Void)?
+    /// How often `setRecap` reads a file again when it was saved under it.
+    static let recapAttempts = 3
     /// `rewriteFinal` wrote `transcript (refined).md` (the user had edited
     /// the transcript): a recap goes into that file too.
     private var refinedCopyURL: URL?
@@ -99,6 +175,7 @@ nonisolated final class MeetingTranscriptWriter {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
         let url = directory.appendingPathComponent("transcript.md")
         fileURL = url
+        savedURL = url
 
         let tf = DateFormatter()
         tf.dateFormat = "yyyy-MM-dd HH:mm"
@@ -115,11 +192,13 @@ nonisolated final class MeetingTranscriptWriter {
         try stub.data(using: .utf8)!.write(to: url, options: .atomic)
         handle = try FileHandle(forWritingTo: url)
         openParagraphOffset = try handle.seekToEnd()
+        liveStamp = Self.stamp(url)
     }
 
     func append(start: Double, end: Double, label: String, text: String) throws {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        try leaveAnEditedLiveFileAlone()
         segments.append(Segment(start: start, end: end, label: label, text: trimmed))
 
         if var open = openParagraph, open.label == label, start - open.end <= mergeGap {
@@ -140,6 +219,7 @@ nonisolated final class MeetingTranscriptWriter {
     /// once so a crash still shows where the gap is (the audio covers it).
     func appendFailure(start: Double, end: Double, label: String) throws {
         let segment = Segment(start: start, end: end, label: label, text: "", kind: .failed)
+        try leaveAnEditedLiveFileAlone()
         segments.append(segment)
         // Close whatever paragraph is open: a marker never merges.
         openParagraphOffset = try handle.seekToEnd()
@@ -147,6 +227,7 @@ nonisolated final class MeetingTranscriptWriter {
         try handle.write(contentsOf: (Self.renderEntry(segment) + "\n\n").data(using: .utf8)!)
         try handle.synchronize()
         openParagraphOffset = try handle.seekToEnd()
+        liveStamp = Self.stamp(savedURL)
     }
 
     /// `<meeting folder>/screenshots`. Created with the first screenshot.
@@ -176,12 +257,14 @@ nonisolated final class MeetingTranscriptWriter {
     func appendScreenshot(at clock: Double, relativePath: String) throws {
         let segment = Segment(start: clock, end: clock, label: "", text: relativePath,
                               kind: .screenshot)
+        try leaveAnEditedLiveFileAlone()
         segments.append(segment)
         openParagraphOffset = try handle.seekToEnd()
         openParagraph = nil
         try handle.write(contentsOf: (Self.renderEntry(segment) + "\n\n").data(using: .utf8)!)
         try handle.synchronize()
         openParagraphOffset = try handle.seekToEnd()
+        liveStamp = Self.stamp(savedURL)
     }
 
     /// A meeting title as a folder name: path-hostile characters become `-`;
@@ -219,12 +302,63 @@ nonisolated final class MeetingTranscriptWriter {
 
     var failureCount: Int { segments.count { $0.kind == .failed } }
 
+    /// The live file changed since the app last wrote it (an editor saved
+    /// it, or it was moved away): it is the user's now. The recording goes
+    /// on in a file next to it, which starts with everything so far, so a
+    /// crash still leaves the whole transcript.
+    private func leaveAnEditedLiveFileAlone() throws {
+        guard Self.stamp(savedURL) != liveStamp else { return }
+        try? handle.close()
+        let side = recordedCopyURL()
+        var md = "# \(placeholderTitle)\n\(startedLine)\n\(projectLine)\n## Transcript\n\n"
+        let soFar = Self.renderParagraphs(segments.sorted { $0.start < $1.start }, mergeGap: mergeGap)
+        if !soFar.isEmpty { md += soFar + "\n" }
+        try md.data(using: .utf8)!.write(to: side, options: .atomic)
+        handle = try FileHandle(forWritingTo: side)
+        openParagraphOffset = try handle.seekToEnd()
+        openParagraph = nil
+        savedURL = side
+        liveStamp = Self.stamp(side)
+    }
+
+    /// Where the recording goes when the file it was going to is the user's
+    /// now: `transcript.md` again if that was moved away, else
+    /// `transcript (recorded).md`, `transcript (recorded 2).md`, …
+    private func recordedCopyURL() -> URL {
+        var candidate = fileURL
+        var number = 1
+        while FileManager.default.fileExists(atPath: candidate.path) {
+            let suffix = number == 1 ? "" : " \(number)"
+            candidate = folderURL.appendingPathComponent("transcript (recorded\(suffix)).md")
+            number += 1
+        }
+        return candidate
+    }
+
     /// Close the incremental file and atomically replace it with the final
-    /// transcript. Can be called again (the refinement rewrites the file).
+    /// transcript. A live file the user edited during the recording is not
+    /// replaced: the final transcript then goes into a file next to it
+    /// (`savedURL` says which).
     func finalize(duration: TimeInterval, modelLine: String) throws {
         try? handle.close()
-        try write(rendered(duration: duration, modelLine: modelLine), to: fileURL)
-        finalizedModified = Self.modified(fileURL)
+        let md = rendered(duration: duration, modelLine: modelLine)
+        var inPlace = false
+        if let liveStamp, Self.stamp(savedURL) == liveStamp {
+            do {
+                try write(md, to: savedURL, expecting: liveStamp)
+                inPlace = true
+            } catch is WriteConflict {
+                // Saved by an editor this very moment: the user's too.
+            }
+        }
+        if !inPlace {
+            let side = recordedCopyURL()
+            try write(md, to: side)
+            savedURL = side
+        }
+        finalizedStamp = Self.stamp(savedURL)
+        liveStamp = finalizedStamp
+        if let recap { recapWritten[savedURL] = recap }
     }
 
     /// Write the transcript again after `finalize`, with the segments as they
@@ -235,16 +369,37 @@ nonisolated final class MeetingTranscriptWriter {
     @discardableResult
     func rewriteFinal(duration: TimeInterval, modelLine: String) throws -> URL {
         let md = rendered(duration: duration, modelLine: modelLine)
-        let untouched = finalizedModified != nil && Self.modified(fileURL) == finalizedModified
-        guard untouched else {
-            let side = folderURL.appendingPathComponent("transcript (refined).md")
-            try write(md, to: side)
-            refinedCopyURL = side
-            return side
+        if let finalizedStamp, Self.stamp(savedURL) == finalizedStamp {
+            do {
+                try write(md, to: savedURL, expecting: finalizedStamp)
+                self.finalizedStamp = Self.stamp(savedURL)
+                if let recap { recapWritten[savedURL] = recap }
+                return savedURL
+            } catch is WriteConflict {
+                // Saved by an editor this very moment: an edit like any other.
+            }
         }
-        try write(md, to: fileURL)
-        finalizedModified = Self.modified(fileURL)
-        return fileURL
+        let side = folderURL.appendingPathComponent("transcript (refined).md")
+        try write(md, to: side)
+        refinedCopyURL = side
+        if let recap { recapWritten[side] = recap }
+        return side
+    }
+
+    /// `rewriteFinal` with new segments (the refinement's). They count only
+    /// once they are on disk: if the write fails, the segments are the
+    /// previous ones again, so the recap is made from the transcript that
+    /// is saved and not from one that never was.
+    @discardableResult
+    func rewriteFinal(duration: TimeInterval, modelLine: String, segments new: [Segment]) throws -> URL {
+        let previous = segments
+        segments = new
+        do {
+            return try rewriteFinal(duration: duration, modelLine: modelLine)
+        } catch {
+            segments = previous
+            throw error
+        }
     }
 
     /// `- Project: <name>` and its line break, or nothing.
@@ -260,7 +415,7 @@ nonisolated final class MeetingTranscriptWriter {
         md += "- Model: \(modelLine)\n\n"
         md += "## Transcript\n\n"
         md += Self.renderParagraphs(segments.sorted { $0.start < $1.start }, mergeGap: mergeGap)
-        return recap.map { Self.insertingRecap($0, into: md) } ?? md
+        return recap.flatMap { Self.insertingRecap($0, into: md) } ?? md
     }
 
     // MARK: - Recap
@@ -273,30 +428,63 @@ nonisolated final class MeetingTranscriptWriter {
     }
 
     /// Put `markdown` at the top of the finished transcript, as a `## Recap`
-    /// section before `## Transcript` (replacing the recap that is there, and
-    /// nothing else: see `insertingRecap`). The
-    /// section goes into the file as it is on disk now, so what the user
-    /// changed in it stays; each file is replaced atomically. It also goes
-    /// into `transcript (refined).md` when the refinement wrote one. Returns
-    /// the files written; a blank recap writes nothing.
+    /// section before `## Transcript`. The section goes into each file as
+    /// it is on disk now, so what the user changed in it stays; each file is
+    /// replaced atomically. It goes into `transcript.md`, into the recorded
+    /// copy when the recording ended in one, and into
+    /// `transcript (refined).md` when the refinement wrote one.
+    ///
+    /// Only a recap the app wrote into that file, and that still reads as
+    /// it wrote it, is replaced. A file with any other `## Recap` section in
+    /// that place (the user's own, or the app's after an edit) gets nothing:
+    /// see `insertingRecap`. A file that is saved by someone else between
+    /// the read and the replacement is read and merged again, up to
+    /// `recapAttempts` times, and then left alone. One file failing does not
+    /// stop the others; the result says what happened to each. A blank
+    /// recap writes nothing.
     @discardableResult
-    func setRecap(_ markdown: String) throws -> [URL] {
+    func setRecap(_ markdown: String) -> RecapWrite {
+        var result = RecapWrite()
         let body = Self.recapBody(markdown)
-        guard !body.isEmpty else { return [] }
-        recap = body
-        var written: [URL] = []
-        for url in [fileURL] + (refinedCopyURL.map { [$0] } ?? []) {
-            // A transcript the user moved or deleted is not made again.
-            guard let data = try? Data(contentsOf: url),
-                  let current = String(data: data, encoding: .utf8) else { continue }
-            let untouched = url == fileURL && finalizedModified != nil
-                && Self.modified(fileURL) == finalizedModified
-            let updated = Self.insertingRecap(body, into: current)
-            if updated != current { try write(updated, to: url) }
-            if untouched { finalizedModified = Self.modified(fileURL) }
-            written.append(url)
+        guard !body.isEmpty else { return result }
+        var targets = [fileURL]
+        for url in [savedURL, refinedCopyURL].compactMap({ $0 }) where !targets.contains(url) {
+            targets.append(url)
         }
-        return written
+        for url in targets {
+            for attempt in 1...Self.recapAttempts {
+                // A transcript the user moved or deleted is not made again.
+                guard let before = Self.stamp(url), let data = try? Data(contentsOf: url),
+                      let current = String(data: data, encoding: .utf8) else {
+                    result.missing.append(url)
+                    break
+                }
+                guard let updated = Self.insertingRecap(body, into: current,
+                                                        replacing: recapWritten[url]) else {
+                    result.occupied.append(url)
+                    break
+                }
+                do {
+                    if updated != current {
+                        try write(updated, to: url, expecting: before)
+                        // The recap's own write is not an edit by the user.
+                        if url == savedURL, finalizedStamp == before {
+                            finalizedStamp = Self.stamp(url)
+                        }
+                    }
+                    recapWritten[url] = body
+                    result.written.append(url)
+                    break
+                } catch is WriteConflict {
+                    if attempt == Self.recapAttempts { result.conflicted.append(url) }
+                } catch {
+                    result.failed.append(.init(url: url, reason: error.localizedDescription))
+                    break
+                }
+            }
+        }
+        if !result.written.isEmpty { recap = body }
+        return result
     }
 
     /// A recap as it goes under `## Recap`: trimmed, and with no heading of
@@ -316,14 +504,23 @@ nonisolated final class MeetingTranscriptWriter {
     }
 
     /// `markdown` with `recap` in the app's own place: a `## Recap` section
-    /// between the header list and `## Transcript`. Only a recap section in
-    /// that place is ever replaced (up to the next heading of the first or
-    /// second level); a `## Recap` heading anywhere after `## Transcript`
-    /// is the user's and is not touched. In a file without `## Transcript`
-    /// (the user rewrote it) the section goes after the title and the
-    /// header list and no line is removed. Applying it again with the same
-    /// recap changes nothing.
-    static func insertingRecap(_ recap: String, into markdown: String) -> String {
+    /// between the header list and `## Transcript`. Returns nil, and so
+    /// nothing is to be written, when a `## Recap` section is there that is
+    /// not the app's to replace.
+    ///
+    /// `own` is the recap the app wrote into this file before, if it did. A
+    /// `## Recap` section before `## Transcript` is replaced only when it
+    /// still begins with exactly those lines (and then only those lines are
+    /// replaced; anything the user wrote under them stays). Any other
+    /// `## Recap` section there is the user's: one they wrote by hand, or
+    /// the app's after they edited it. A `## Recap` heading anywhere after
+    /// `## Transcript` is the user's notes and neither touched nor in the
+    /// way. In a file without `## Transcript` (the user rewrote it) the
+    /// section goes after the title and the header list and no line is
+    /// removed; a `## Recap` heading anywhere in such a file counts.
+    /// Applying it again with the same recap as `own` changes nothing.
+    static func insertingRecap(_ recap: String, into markdown: String,
+                               replacing own: String? = nil) -> String? {
         var lines = markdown.components(separatedBy: "\n")
         func isHeading(_ line: String, _ heading: String) -> Bool {
             line.trimmingCharacters(in: .whitespaces) == heading
@@ -332,26 +529,28 @@ nonisolated final class MeetingTranscriptWriter {
             line.trimmingCharacters(in: .whitespaces).isEmpty
         }
         let section = [recapHeading, ""] + recap.components(separatedBy: "\n")
+        let transcript = lines.firstIndex { isHeading($0, transcriptHeading) }
+        // Where a recap section of the app's can be.
+        let place = transcript ?? lines.endIndex
         var at: Int
-        if let transcript = lines.firstIndex(where: { isHeading($0, transcriptHeading) }) {
+        if let start = lines[..<place].firstIndex(where: { isHeading($0, recapHeading) }) {
+            guard let own else { return nil }
+            let ownLines = own.components(separatedBy: "\n")
+            let first = lines[(start + 1)..<place].firstIndex { !isBlank($0) } ?? place
+            let end = first + ownLines.count
+            guard end <= place, Array(lines[first..<end]) == ownLines,
+                  end == place || isBlank(lines[end])
+                    || lines[end].hasPrefix("## ") || lines[end].hasPrefix("# ")
+            else { return nil }
+            lines.removeSubrange(start..<end)
+            at = start
+        } else if let transcript {
             at = transcript
-            if let start = lines[..<transcript].firstIndex(where: { isHeading($0, recapHeading) }) {
-                let end = lines[(start + 1)..<transcript]
-                    .firstIndex { $0.hasPrefix("## ") || $0.hasPrefix("# ") } ?? transcript
-                lines.removeSubrange(start..<end)
-                at = start
-            }
         } else {
             at = 0
             if lines.first?.hasPrefix("# ") == true {
                 at = 1
                 while at < lines.count, lines[at].hasPrefix("- ") { at += 1 }
-            }
-            // This very recap is there already: leave the file alone.
-            let next = lines[at...].firstIndex { !isBlank($0) } ?? lines.endIndex
-            if Array(lines[next...].prefix(section.count)) == section,
-               next + section.count >= lines.count || isBlank(lines[next + section.count]) {
-                return markdown
             }
         }
         // One blank line before the section and one after, whatever blank
@@ -365,19 +564,34 @@ nonisolated final class MeetingTranscriptWriter {
         return out.joined(separator: "\n")
     }
 
-    private func write(_ md: String, to url: URL) throws {
+    /// Replace `url` with `md` through a temp file. With `expecting`, the
+    /// file must still be what it was then; if it is not, nothing is
+    /// replaced and `WriteConflict` is thrown. The look is the last thing
+    /// before the replacement, after the new version is on disk.
+    private func write(_ md: String, to url: URL, expecting: FileStamp? = nil) throws {
         let tmp = url.deletingLastPathComponent()
             .appendingPathComponent(".\(url.lastPathComponent).tmp")
         try md.data(using: .utf8)!.write(to: tmp, options: .atomic)
-        if FileManager.default.fileExists(atPath: url.path) {
-            _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-        } else {
-            try FileManager.default.moveItem(at: tmp, to: url)
+        do {
+            try willReplace?(url)
+            if let expecting, Self.stamp(url) != expecting { throw WriteConflict() }
+            if FileManager.default.fileExists(atPath: url.path) {
+                _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+            } else {
+                try FileManager.default.moveItem(at: tmp, to: url)
+            }
+        } catch {
+            try? FileManager.default.removeItem(at: tmp)
+            throw error
         }
     }
 
-    private static func modified(_ url: URL) -> Date? {
-        (try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date
+    private static func stamp(_ url: URL) -> FileStamp? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        return FileStamp(file: UInt64(info.st_ino), size: Int64(info.st_size),
+                         modifiedSeconds: Int(info.st_mtimespec.tv_sec),
+                         modifiedNanoseconds: Int(info.st_mtimespec.tv_nsec))
     }
 
     func cancel() {
@@ -417,6 +631,7 @@ nonisolated final class MeetingTranscriptWriter {
         try handle.write(contentsOf: para.data(using: .utf8)!)
         try handle.truncate(atOffset: openParagraphOffset + UInt64(para.utf8.count))
         try handle.synchronize()
+        liveStamp = Self.stamp(savedURL)
     }
 
     private static func renderParagraphs(_ sorted: [Segment], mergeGap: Double) -> String {

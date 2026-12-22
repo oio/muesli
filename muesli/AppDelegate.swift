@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     private var settingsWindow: NSWindow?
     private var loginItem: NSMenuItem?
     private var updater: AppUpdater!
+    /// Keeps a meeting start and an update's relaunch apart.
+    private let relaunchGate = RelaunchGate()
     private let updateItem = NSMenuItem(title: "Check for Updates…",
                                         action: #selector(checkForUpdates), keyEquivalent: "")
     private var terminationPending = false
@@ -51,7 +53,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             defaults: .standard)
         #endif
         Task { await model.warmUp(updatedTo: updatedTo) }
-        updater = AppUpdater(blocker: { [weak self] in self?.updateBlocker })
+        updater = AppUpdater(gate: relaunchGate, blocker: { [weak self] in self?.updateBlocker })
 
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         refreshStatusIcon()
@@ -106,17 +108,32 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
             // open Settings instead of recording into a wall of failures.
             HUD.shared.show(GatewayError.notConfigured.userMessage, delay: 3)
             openSettings()
+        } else if relaunchGate.relaunchApproved {
+            // The app is about to quit for an update: a meeting started now
+            // would be cut off.
+            HUD.shared.show(UpdatePolicy.updatingMessage, delay: 3)
         } else {
             // Ask for optional context first ("Interview with Alex") — it
             // titles the transcript — and an optional project from the
             // shared list. The list is refreshed in the background; neither
             // that nor adding a new name holds the recording up.
             let model = model!
+            let gate = relaunchGate
             model.projects.refresh(client: model.client, config: model.gateway.config)
             MeetingStartPrompt.shared.show(projects: { model.projects.suggestions }) { context, typed in
+                // Reserved here, in the same turn of the main actor as the
+                // Return key: the prompt is gone and the session does not
+                // say "starting" yet, and an update must not slip in between.
+                guard gate.reserveStart() else {
+                    HUD.shared.show(UpdatePolicy.updatingMessage, delay: 3)
+                    return
+                }
                 let project = model.projects.use(typed, client: model.client,
                                                  config: model.gateway.config)
-                Task { await meeting.start(context: context, project: project) }
+                Task {
+                    await meeting.start(context: context, project: project)
+                    gate.releaseStart()
+                }
             }
         }
     }
@@ -128,13 +145,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate, NSMenu
     /// What a relaunch for an update would interrupt right now, if anything.
     private var updateBlocker: UpdateBlocker? {
         guard let model else { return nil }
-        if model.meeting.isActive { return .meeting }
-        if model.meeting.isRefining { return .refining }
-        if model.meeting.isRecapping { return .recapping }
-        // Settings only while someone is in it: a window left open in the
-        // background must not hold updates back for days.
-        if settingsWindow?.isKeyWindow == true || MeetingStartPrompt.shared.isShowing { return .windowOpen }
-        return nil
+        return UpdatePolicy.blocker(meetingActive: model.meeting.isActive,
+                                    startPromptOpen: MeetingStartPrompt.shared.isShowing,
+                                    startReserved: relaunchGate.startReserved,
+                                    refining: model.meeting.isRefining,
+                                    recapping: model.meeting.isRecapping,
+                                    settingsInUse: settingsWindow?.isKeyWindow == true)
     }
 
     @objc private func showMeetingHUD() {

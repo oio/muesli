@@ -173,13 +173,15 @@ nonisolated final class MeetingRecapper: Sendable {
 
 extension MeetingTranscriptWriter {
     /// Ask `recapper` for a recap of this finished transcript and put it at
-    /// the top of the file. Returns the files written. Throws on any
-    /// failure, and then nothing on disk has changed.
+    /// the top of the file. Throws when no recap could be made, and then
+    /// nothing on disk has changed. Otherwise returns what `setRecap` did
+    /// with each file: one of them can have the recap while another could
+    /// not be written or was left to the user.
     @MainActor
     @discardableResult
-    func addRecap(using recapper: MeetingRecapper, config: GatewayConfig) async throws -> [URL] {
+    func addRecap(using recapper: MeetingRecapper, config: GatewayConfig) async throws -> RecapWrite {
         let markdown = try await recapper.recap(transcript: recapSource(), title: title,
                                                 project: project, config: config)
-        return try setRecap(markdown)
+        return setRecap(markdown)
     }
 }

@@ -207,7 +207,7 @@ struct MeetingRecapperTests {
         let w = try finishedTranscript()
         let before = try String(contentsOf: w.fileURL, encoding: .utf8)
         let written = try await w.addRecap(using: recapper, config: gw.config)
-        #expect(written == [w.fileURL])
+        #expect(written.written == [w.fileURL])
         let md = try String(contentsOf: w.fileURL, encoding: .utf8)
         #expect(md == before.replacingOccurrences(
             of: "## Transcript", with: "## Recap\n\n\(Self.markdown)\n\n## Transcript"))

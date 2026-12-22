@@ -49,6 +49,24 @@ enum UpdatePolicy {
         }
     }
 
+    /// What a relaunch for an update would interrupt right now, if anything.
+    /// The start prompt and a start that was just committed count as the
+    /// meeting itself: nothing may relaunch the app under them, not even
+    /// "Restart to Update". Settings counts only while someone is in it (a
+    /// window left open in the background must not hold updates back for
+    /// days), and not at all for a restart the person asked for.
+    static func blocker(meetingActive: Bool, startPromptOpen: Bool, startReserved: Bool,
+                        refining: Bool, recapping: Bool, settingsInUse: Bool) -> UpdateBlocker? {
+        if meetingActive || startPromptOpen || startReserved { return .meeting }
+        if refining { return .refining }
+        if recapping { return .recapping }
+        if settingsInUse { return .windowOpen }
+        return nil
+    }
+
+    /// What Start says while the app is about to relaunch for an update.
+    static let updatingMessage = "updating muesli…"
+
     static let lastLaunchedVersionKey = "lastLaunchedVersion"
     static let updatedMessage = "muesli has been updated!"
 
@@ -78,7 +96,8 @@ enum UpdatePolicy {
 /// Why a downloaded update cannot be installed right now. Installing relaunches
 /// the app, so it waits for all of these.
 enum UpdateBlocker: Equatable {
-    /// A meeting is starting, recording or being finalized.
+    /// A meeting is starting, recording or being finalized, or the start
+    /// prompt is open.
     case meeting
     /// A finished meeting is being transcribed again; a relaunch would give
     /// that up (the job is not picked up again after a restart).
@@ -86,7 +105,7 @@ enum UpdateBlocker: Equatable {
     /// The recap of a finished meeting is being made; a relaunch would give
     /// that up too.
     case recapping
-    /// Someone is typing in Settings or in the meeting-name prompt.
+    /// Someone is typing in Settings.
     case windowOpen
 
     func waitMessage(version: String) -> String {
@@ -96,6 +115,68 @@ enum UpdateBlocker: Equatable {
         case .recapping: "muesli \(version) installs after the recap"
         case .windowOpen: "muesli \(version) installs when its window is closed"
         }
+    }
+}
+
+/// Starting a meeting and relaunching for an update exclude each other. Both
+/// sides ask here, on the main actor, so there is no moment in which both
+/// can go ahead: a start is reserved the instant the prompt is committed
+/// (before the session has had a chance to say it is starting) and holds a
+/// relaunch back; a relaunch that was approved refuses every start until the
+/// app has quit or the install has failed.
+///
+/// Sparkle asks the app to quit some time after the approval, through its
+/// installer, and does not always say when an install came to nothing. So an
+/// approval that is not followed by a quit within `approvalLifetime` counts
+/// as failed: without that, one stuck install would refuse every meeting
+/// until someone quits muesli by hand.
+@MainActor
+final class RelaunchGate {
+    static let approvalLifetime: TimeInterval = 120
+
+    private let now: () -> Date
+    private var startsReserved = 0
+    private var approvedAt: Date?
+
+    init(now: @escaping () -> Date = Date.init) {
+        self.now = now
+    }
+
+    /// A start was committed and has not finished starting (or failing).
+    var startReserved: Bool { startsReserved > 0 }
+
+    /// The app is about to be asked to quit for an update.
+    var relaunchApproved: Bool {
+        guard let approvedAt else { return false }
+        return now().timeIntervalSince(approvedAt) < Self.approvalLifetime
+    }
+
+    /// Call synchronously when the person commits the start. False when the
+    /// app is about to relaunch: the start must not happen.
+    func reserveStart() -> Bool {
+        guard !relaunchApproved else { return false }
+        startsReserved += 1
+        return true
+    }
+
+    /// The start is over: the meeting is recording (the session says so
+    /// itself from here on) or it could not start.
+    func releaseStart() {
+        startsReserved = max(0, startsReserved - 1)
+    }
+
+    /// The updater's last word before it lets Sparkle go on. False while a
+    /// start is reserved: the relaunch has to wait.
+    @discardableResult
+    func approveRelaunch() -> Bool {
+        guard !startReserved else { return false }
+        approvedAt = now()
+        return true
+    }
+
+    /// The install failed or was postponed after all: starts are fine again.
+    func relaunchCalledOff() {
+        approvedAt = nil
     }
 }
 
@@ -115,15 +196,22 @@ final class DeferredInstall {
     /// refinement about to be queued) or cover the "meeting saved" note.
     static let idlePollsNeeded = 2
 
-    private let blocker: () -> UpdateBlocker?
+    private let externalBlocker: () -> UpdateBlocker?
+    private let gate: RelaunchGate
     private var install: (() -> Void)?
     private var idlePolls = 0
     private(set) var version: String?
 
     var isPending: Bool { install != nil }
 
-    init(blocker: @escaping () -> UpdateBlocker?) {
-        self.blocker = blocker
+    init(blocker: @escaping () -> UpdateBlocker?, gate: RelaunchGate) {
+        self.externalBlocker = blocker
+        self.gate = gate
+    }
+
+    /// A start that is reserved is a meeting, whatever the app says.
+    private func blocker() -> UpdateBlocker? {
+        gate.startReserved ? .meeting : externalBlocker()
     }
 
     func hold(version: String, install: @escaping () -> Void) {
@@ -156,7 +244,11 @@ final class DeferredInstall {
         return start()
     }
 
+    /// Running the install is the approval: Sparkle does not ask again when
+    /// it resumes an install it had postponed, and it asks the app to quit
+    /// only later. From here on no meeting can start.
     private func start() -> Outcome {
+        guard gate.approveRelaunch() else { return .blocked(.meeting) }
         let run = install
         install = nil
         version = nil
@@ -174,6 +266,7 @@ final class AppUpdater: NSObject {
     private let log = Logger(subsystem: "studio.oio.muesli", category: "Update")
     private var controller: SPUStandardUpdaterController?
     private let blocker: () -> UpdateBlocker?
+    private let gate: RelaunchGate
     private let deferred: DeferredInstall
     private var pollTimer: Timer?
     /// Version of an update that Sparkle's own window offers and that is not
@@ -191,9 +284,10 @@ final class AppUpdater: NSObject {
         UpdatePolicy.menuTitle(readyVersion: deferred.version, pendingVersion: pendingVersion)
     }
 
-    init(bundle: Bundle = .main, blocker: @escaping () -> UpdateBlocker?) {
+    init(bundle: Bundle = .main, gate: RelaunchGate, blocker: @escaping () -> UpdateBlocker?) {
         self.blocker = blocker
-        self.deferred = DeferredInstall(blocker: blocker)
+        self.gate = gate
+        self.deferred = DeferredInstall(blocker: blocker, gate: gate)
         super.init()
         #if DEBUG
         // A Debug build has version 1.0 (1): it would offer every release.
@@ -231,7 +325,7 @@ final class AppUpdater: NSObject {
         case .started:
             stopPolling()
             log.info("installing \(version, privacy: .public): chosen in the menu")
-            HUD.shared.show("updating muesli…", delay: 5)
+            HUD.shared.show(UpdatePolicy.updatingMessage, delay: 5)
         case .blocked(let blocker):
             HUD.shared.show(blocker.waitMessage(version: version), delay: 4)
         case .waiting, .nothingPending:
@@ -299,18 +393,37 @@ extension AppUpdater: SPUUpdaterDelegate {
 
     /// The last stop before the app is asked to quit for an install, whichever
     /// way it was started (also "Install and Relaunch" in Sparkle's window). If
-    /// a meeting began in the meantime, the relaunch waits for it.
+    /// a meeting began in the meantime, or one is about to (the start prompt
+    /// is open, a start was just committed), the relaunch waits for it.
+    /// Letting it pass is the approval: no meeting can start after that.
     nonisolated func updater(_ updater: SPUUpdater, shouldPostponeRelaunchForUpdate item: SUAppcastItem,
                              untilInvokingBlock installHandler: @escaping () -> Void) -> Bool {
         let version = item.displayVersionString
         nonisolated(unsafe) let install = installHandler
         return MainActor.assumeIsolated {
-            guard let blocker = blocker(), blocker != .windowOpen else { return false }
+            var blocker = blocker()
+            if blocker == .windowOpen { blocker = nil }
+            // No blocker and still no approval: a start is reserved.
+            if blocker == nil, !gate.approveRelaunch() { blocker = .meeting }
+            guard let blocker else { return false }
+            // An approval given when the install was started no longer holds.
+            gate.relaunchCalledOff()
             log.info("relaunch for \(version, privacy: .public) postponed: muesli is busy")
             hold(version: version, install: install)
             HUD.shared.show(blocker.waitMessage(version: version), delay: 4)
             return true
         }
+    }
+
+    /// Sparkle is about to tell its installer to go on, on every path (also
+    /// one that skipped the question above). The quit request follows.
+    nonisolated func updater(_ updater: SPUUpdater, willInstallUpdate item: SUAppcastItem) {
+        MainActor.assumeIsolated { _ = gate.approveRelaunch() }
+    }
+
+    /// The update came to nothing: meetings can start again.
+    nonisolated func updater(_ updater: SPUUpdater, didAbortWithError error: Error) {
+        MainActor.assumeIsolated { gate.relaunchCalledOff() }
     }
 }
 
